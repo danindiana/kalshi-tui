@@ -21,6 +21,10 @@ Choose **one** execution mode (do not run both `auto-trader.timer` and `daemon.s
   ```bash
   systemctl --user enable --now kalshi-daemon.service
   ```
+- **Passive Maker / Retail-Flow Harvesting (post-only bids, safe `DRY_RUN=1` default):**
+  ```bash
+  systemctl --user enable --now kalshi-maker.service
+  ```
 
 Optional supporting services:
 

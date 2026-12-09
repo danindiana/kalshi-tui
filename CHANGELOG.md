@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0 — Passive Maker / Retail-Flow Harvesting Strategy
+
+- **Passive Maker Strategy (`kalshi_trader/maker_strategy.py`)**: Never-cross-spread (`bid < ask`, `post_only`) resting-bid pricer that harvests retail favorite-longshot bias (selling overpriced ≤25¢ YES lottery tickets via passive NO bids while blocking <15¢ longshot buys), accounts for Kalshi's maker fee schedule (0–1.75%), and enforces adverse-selection cancel triggers (5m gamma expiry cutoff, $150 adverse spot move, or vanished edge).
+- **Passive Maker Runner & Cancel API (`kalshi_trader/maker_runner.py`, `auth.py`, `kalshi_client.py`, `daemon/http_client.py`)**: Isolated `maker_trader.db`, live `DELETE /portfolio/orders/{order_id}` cancel support, `post_only=True` order placement, CLI `kalshi-trader maker`, and portable `systemd/kalshi-maker.service`.
+- **Honest Passive-Maker Fill Simulator (`training/train_residual.py`)**: `backtest_passive_maker()` evaluates side-by-side against taker backtesting on `kalshi_markets.db` — counting fills only when subsequent chronological snapshots cross our resting bid before an adverse-selection cancel fires.
+- **Multi-Series Quote Collector (`kalshi_trader/market_collector.py`)**: `--series` now accepts comma-separated Kalshi series (e.g. `KXBTCD,KXHIGHNY`) to gather softer retail-heavy markets alongside hourly BTC.
+- **New Diagrams**: Added `diagrams/monolith/04_maker_vs_taker_microstructure.png` and `05_passive_maker_lifecycle.png`.
+
 ## 2.1.0 — Real-Price Market Collector & Residual Trainer
 
 - **Kalshi Market-Price & Settlement Collector (`kalshi_trader/market_collector.py`)**: Continuously records real Kalshi `KXBTCD` bid/ask/mid/spread/volume/OI alongside BTC spot, multi-window realized volatility (`rv_5m`, `rv_15m`, `rv_60m`), log returns (`ret_5m`, `ret_15m`, `ret_60m`), Wilder RSI-14, MACD, and optional Gemini L2 OB features into `kalshi_markets.db`, and automatically backfills settlement results.

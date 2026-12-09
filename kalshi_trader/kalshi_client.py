@@ -182,3 +182,26 @@ def get_live_balance(signer) -> float:
         return float(cents) / 100.0
     except Exception:
         return -1.0
+
+
+def get_resting_orders(signer, ticker: str | None = None) -> list[dict[str, Any]]:
+    """Fetch currently resting limit orders from Kalshi."""
+    url = f"{KALSHI_BASE}/portfolio/orders?status=resting"
+    if ticker:
+        url += f"&ticker={ticker}"
+    try:
+        r = signer.get(url)
+        r.raise_for_status()
+        return r.json().get("orders", [])
+    except Exception:
+        return []
+
+
+def cancel_order(signer, order_id: str) -> bool:
+    """Cancel a resting Kalshi order by order_id. Returns True on success."""
+    try:
+        r = signer.delete(f"{KALSHI_BASE}/portfolio/orders/{order_id}")
+        r.raise_for_status()
+        return True
+    except Exception:
+        return False

@@ -1,0 +1,17 @@
+[Unit]
+Description=Kalshi Passive Maker / Retail-Flow Harvesting Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/kalshi-tui
+EnvironmentFile=-%h/.config/kalshi-tui/trader.env
+ExecStart=%h/kalshi-tui/.venv/bin/python -m kalshi_trader.cli maker --interval 30 --series KXBTCD
+Restart=always
+RestartSec=10
+StandardOutput=append:%h/.local/share/kalshi-tui/maker_trader.log
+StandardError=append:%h/.local/share/kalshi-tui/maker_trader.log
+
+[Install]
+WantedBy=default.target

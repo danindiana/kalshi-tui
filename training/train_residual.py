@@ -39,7 +39,12 @@ import pandas as pd
 from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 
-from kalshi_trader.config import AppPaths
+from kalshi_trader.config import AppPaths, MakerConfig
+from kalshi_trader.maker_strategy import (
+    compute_maker_quote,
+    kalshi_maker_fee,
+    should_cancel_resting_order,
+)
 from kalshi_trader.model_loader import ResidualXGB, _logit
 
 BASE_RESIDUAL_FEATURES = [
@@ -317,6 +322,144 @@ def backtest_real_prices(
     }
 
 
+def backtest_passive_maker(
+    model: ResidualXGB,
+    df_test: pd.DataFrame,
+    feature_cols: list[str],
+    *,
+    maker_cfg: MakerConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Honest passive-maker fill simulator on REAL historical Kalshi snapshots:
+      1. At the first qualifying snapshot for a ticker, post a passive resting
+         limit bid strictly below the current ask via `compute_maker_quote`.
+      2. Walk subsequent chronological snapshots of that SAME ticker:
+           - If adverse-selection cancel fires (`should_cancel_resting_order`)
+             before fill -> order is CANCELED (no fill, $0 cost).
+           - If a later snapshot's ask drops to/through our resting bid
+             (`ask <= bid_dollars`) -> order FILLS passively at `bid_dollars`
+             paying `kalshi_maker_fee(bid_dollars)`.
+           - Otherwise -> order expires UNFILLED ($0 cost).
+      3. Settle filled orders against true Kalshi outcome `y`.
+    """
+    cfg = maker_cfg or MakerConfig()
+    if df_test.empty:
+        return {
+            "quotes_posted": 0,
+            "fills": 0,
+            "fill_rate": 0.0,
+            "canceled_adverse": 0,
+            "unfilled": 0,
+            "longshot_fills": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate": 0.0,
+            "gross_pnl": 0.0,
+            "total_fees": 0.0,
+            "net_pnl": 0.0,
+            "total_cost": 0.0,
+            "roi": 0.0,
+        }
+
+    X_te = df_test[feature_cols].astype("float32").values
+    probs = model.predict_proba(X_te)[:, 1]
+    work = df_test.copy()
+    work["_fair_yes"] = probs
+
+    quotes_posted = fills = canceled_adverse = unfilled = longshot_fills = 0
+    wins = losses = 0
+    gross_pnl = total_fees = total_cost = 0.0
+
+    for _, grp in work.groupby("ticker", sort=False):
+        grp = grp.sort_values("captured_at_ms").reset_index(drop=True)
+        active_quote = None
+        placed_spot = 0.0
+
+        for _, row in grp.iterrows():
+            spot = float(row["spot_price"])
+            mins = float(row["mins_to_expiry"])
+            fair_yes = float(row["_fair_yes"])
+
+            if active_quote is None:
+                q = compute_maker_quote(
+                    ticker=str(row["ticker"]),
+                    strike=float(row["strike"]),
+                    spot_price=spot,
+                    fair_prob_yes=fair_yes,
+                    yes_bid=None if pd.isna(row["yes_bid"]) else float(row["yes_bid"]),
+                    yes_ask=None if pd.isna(row["yes_ask"]) else float(row["yes_ask"]),
+                    no_bid=None if pd.isna(row["no_bid"]) else float(row["no_bid"]),
+                    no_ask=None if pd.isna(row["no_ask"]) else float(row["no_ask"]),
+                    mins_to_expiry=mins,
+                    ret_5m=0.0 if pd.isna(row.get("ret_5m")) else float(row["ret_5m"]),
+                    cfg=cfg,
+                )
+                if q is not None:
+                    active_quote = q
+                    placed_spot = spot
+                    quotes_posted += 1
+                continue
+
+            # Check whether a later market print crossed our resting bid
+            ask_col = "yes_ask" if active_quote.side == "YES" else "no_ask"
+            cur_ask = None if pd.isna(row[ask_col]) else float(row[ask_col])
+            side_fair = fair_yes if active_quote.side == "YES" else (1.0 - fair_yes)
+
+            # Adverse-selection cancel check
+            cancel_chk = should_cancel_resting_order(
+                side=active_quote.side,
+                bid_cents=active_quote.bid_cents,
+                placed_spot=placed_spot,
+                current_spot=spot,
+                mins_to_expiry=mins,
+                new_fair_prob=side_fair,
+                cfg=cfg,
+            )
+            if cancel_chk.should_cancel:
+                canceled_adverse += 1
+                active_quote = None
+                break
+
+            if cur_ask is not None and cur_ask <= active_quote.bid_dollars + 1e-6:
+                fee = kalshi_maker_fee(active_quote.bid_dollars, 1, cfg.maker_fee_rate)
+                y = int(row["y"])
+                won = (y == 1) if active_quote.side == "YES" else (y == 0)
+                payout = 1.0 if won else 0.0
+                gross_pnl += payout - active_quote.bid_dollars
+                total_fees += fee
+                total_cost += active_quote.bid_dollars + fee
+                fills += 1
+                if active_quote.is_longshot_fade:
+                    longshot_fills += 1
+                if won:
+                    wins += 1
+                else:
+                    losses += 1
+                active_quote = None
+                break
+
+        if active_quote is not None:
+            unfilled += 1
+
+    net_pnl = gross_pnl - total_fees
+    return {
+        "quotes_posted": quotes_posted,
+        "fills": fills,
+        "fill_rate": round(fills / quotes_posted, 4) if quotes_posted else 0.0,
+        "canceled_adverse": canceled_adverse,
+        "unfilled": unfilled,
+        "longshot_fills": longshot_fills,
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(wins / fills, 4) if fills else 0.0,
+        "gross_pnl": round(gross_pnl, 4),
+        "total_fees": round(total_fees, 4),
+        "net_pnl": round(net_pnl, 4),
+        "total_cost": round(total_cost, 4),
+        "roi": round(net_pnl / total_cost, 4) if total_cost > 0 else 0.0,
+    }
+
+
 def train_and_evaluate(
     db_path: Path,
     model_out: Path,
@@ -366,11 +509,12 @@ def train_and_evaluate(
         max_edge=max_edge,
         fee_rate=fee_rate,
     )
+    bt_maker = backtest_passive_maker(model, df_test, feature_cols)
 
     beats_market = brier_model < brier_market
-    deployable = bool(
-        beats_market and bt["net_pnl"] > 0.0 and bt["bets"] >= min_test_bets
-    )
+    taker_passes = bt["net_pnl"] > 0.0 and bt["bets"] >= min_test_bets
+    maker_passes = bt_maker["net_pnl"] > 0.0 and bt_maker["fills"] >= min_test_bets
+    deployable = bool(beats_market and (taker_passes or maker_passes))
 
     metrics = {
         "trained_at": datetime.now(timezone.utc).isoformat(),
@@ -393,6 +537,7 @@ def train_and_evaluate(
             "beats_market_brier": beats_market,
         },
         "backtest_real_asks": bt,
+        "backtest_passive_maker": bt_maker,
         "fee_rate": fee_rate,
         "min_edge": min_edge,
         "max_edge": max_edge,
@@ -445,6 +590,7 @@ def main(argv: list[str] | None = None) -> int:
 
     tm = metrics["test_metrics"]
     bt = metrics["backtest_real_asks"]
+    bm = metrics["backtest_passive_maker"]
     print("\n=== Real-Price Residual Classifier Report ===")
     print(f"Rows (train/val/test): {metrics['rows']}")
     print(
@@ -453,9 +599,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"LogLoss:  model={tm['log_loss_model']:.5f} vs market={tm['log_loss_market']:.5f}")
     print(
-        f"Backtest: {bt['bets']} bets ({bt['wins']}W/{bt['losses']}L, WR={bt['win_rate']*100:.1f}%)  "
+        f"Taker:    {bt['bets']} bets ({bt['wins']}W/{bt['losses']}L, WR={bt['win_rate']*100:.1f}%)  "
         f"gross=${bt['gross_pnl']:+.2f}  fees=${bt['total_fees']:.2f}  "
         f"net=${bt['net_pnl']:+.2f}  ROI={bt['roi']*100:+.1f}%"
+    )
+    print(
+        f"Maker:    {bm['fills']}/{bm['quotes_posted']} filled ({bm['fill_rate']*100:.0f}%, "
+        f"{bm['canceled_adverse']} canceled)  {bm['wins']}W/{bm['losses']}L "
+        f"(WR={bm['win_rate']*100:.1f}%)  fees=${bm['total_fees']:.2f}  "
+        f"net=${bm['net_pnl']:+.2f}  ROI={bm['roi']*100:+.1f}%"
     )
     print(f"Deployable: {metrics['deployable']}  Saved: {metrics['saved_model']}")
     return 0

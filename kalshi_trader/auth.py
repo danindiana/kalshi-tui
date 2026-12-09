@@ -82,6 +82,10 @@ class KalshiSigner:
         headers = self.auth_headers("POST", url)
         return self._session.post(url, headers=headers, json=json, timeout=timeout, **kwargs)
 
+    def delete(self, url: str, timeout: float = 15.0, **kwargs) -> requests.Response:
+        headers = self.auth_headers("DELETE", url)
+        return self._session.delete(url, headers=headers, timeout=timeout, **kwargs)
+
     def close(self) -> None:
         self._session.close()
 

@@ -354,6 +354,11 @@ def backfill_settlements(
     return resolved
 
 
+def parse_series_list(raw: str) -> list[str]:
+    """Parse comma-separated series list, e.g. 'KXBTCD,KXETHUSD,KXHIGHNY'."""
+    return [s.strip().upper() for s in raw.split(",") if s.strip()] or [DEFAULT_SERIES]
+
+
 def capture_once(
     con: sqlite3.Connection,
     *,
@@ -361,7 +366,7 @@ def capture_once(
     signer=None,
     paths: AppPaths | None = None,
 ) -> tuple[int, int]:
-    """Capture one market snapshot batch and backfill any newly settled markets."""
+    """Capture one market snapshot batch across one or more series and backfill settlements."""
     app_paths = paths or AppPaths.from_env()
     now_ms = int(time.time() * 1000)
 
@@ -369,17 +374,26 @@ def capture_once(
     spot_ctx = compute_spot_context(candle_df)
     ob_feats = ob_features_at(now_ms, db_path=app_paths.orderbook_db)
 
-    url = f"{KALSHI_BASE}/markets?status=open&series_ticker={series_ticker}&limit=200"
-    raw_markets = _http_get_json(url, signer=signer).get("markets", [])
-    rows = build_snapshot_rows(
-        raw_markets,
-        spot_ctx,
-        captured_at_ms=now_ms,
-        ob_feats=ob_feats,
-    )
-    n_inserted = insert_snapshots(con, rows)
+    total_inserted = 0
+    for series in parse_series_list(series_ticker):
+        url = f"{KALSHI_BASE}/markets?status=open&series_ticker={series}&limit=200"
+        raw_markets = _http_get_json(url, signer=signer).get("markets", [])
+        # For non-BTC series, relax the BTC-spot strike-distance filter so softer retail
+        # markets (e.g. weather/daily ranges) are captured cleanly alongside KXBTCD.
+        dist_limit = MAX_STRIKE_DIST_PCT if series == "KXBTCD" else 1e9
+        horizon_limit = MAX_HORIZON_MINS if series == "KXBTCD" else 1440.0
+        rows = build_snapshot_rows(
+            raw_markets,
+            spot_ctx,
+            captured_at_ms=now_ms,
+            ob_feats=ob_feats,
+            max_strike_dist_pct=dist_limit,
+            max_horizon_mins=horizon_limit,
+        )
+        total_inserted += insert_snapshots(con, rows)
+
     n_settled = backfill_settlements(con, signer=signer, now_ms=now_ms)
-    return n_inserted, n_settled
+    return total_inserted, n_settled
 
 
 def print_stats(con: sqlite3.Connection) -> None:
@@ -411,7 +425,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backfill-only", action="store_true", help="Backfill settlements only")
     ap.add_argument("--stats", action="store_true", help="Print DB coverage statistics and exit")
     ap.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="Seconds between polls")
-    ap.add_argument("--series", default=DEFAULT_SERIES, help="Kalshi series ticker (default KXBTCD)")
+    ap.add_argument(
+        "--series",
+        default=DEFAULT_SERIES,
+        help="Comma-separated Kalshi series tickers (default KXBTCD; e.g. KXBTCD,KXHIGHNY)",
+    )
     args = ap.parse_args(argv)
 
     paths = AppPaths.from_env()

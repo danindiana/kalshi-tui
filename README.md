@@ -6,7 +6,7 @@ A unified, full-stack automated trading and monitoring suite for Kalshi `KXBTCD`
 - **Unified Python Trading Engine** (`kalshi_trader/`, CLI `kalshi-trader`) — timer-driven auto-trader, long-lived asyncio daemon, isolated mock/shadow trader, interactive paper trader, Gemini L2 orderbook collector, and live Kalshi orderbook conviction gate.
 - **ML Training & Recalibration Pipeline** (`training/`) — directional XGBoost + isotonic calibration (`CalibratedXGB`), 3-bucket horizon ensemble (`early`/`mid`/`late`), OB-coverage-gated weekly auto-retrainer, and per-side recalibration tools.
 - **Diagnostics & Reporting** (`tools/`) — trade/run history viewers, mock-trading gate evaluator, edge landscape diagnostics, and out-of-sample drift checker.
-- **Portable Systemd Units, Diagrams & Postmortems** (`systemd/`, `diagrams/`, `postmortems/`, `docs/`) — user-scoped systemd templates, 35 Graphviz architecture/gate-flow diagrams, and candid engineering postmortems documenting prior Claude build failures and empirical P&L findings.
+- **Portable Systemd Units, Diagrams & Postmortems** (`systemd/`, `diagrams/`, `postmortems/`, `docs/`) — user-scoped systemd templates, 37 Graphviz architecture/gate-flow diagrams, and candid engineering postmortems documenting prior Claude build failures and empirical P&L findings.
 
 ---
 
@@ -29,7 +29,9 @@ kalshi-tui/
 │   ├── mock_trader.py        # Isolated shadow trader writing to mock_trader.db
 │   ├── predict_json.py       # JSON classifier bridge for Rust TUI
 │   ├── orderbook_collector.py# Continuous Gemini L2 snapshot collector
-│   ├── market_collector.py   # Real-time Kalshi KXBTCD bid/ask & settlement collector
+│   ├── market_collector.py   # Real-time Kalshi multi-series bid/ask & settlement collector
+│   ├── maker_strategy.py     # Passive maker / favorite-longshot retail-flow quoting & cancel rules
+│   ├── maker_runner.py       # Post-only resting-bid execution loop (maker_trader.db)
 │   └── daemon/               # Asyncio supervisor (persistent aiohttp, aiosqlite WAL, state machine)
 ├── training/                 # XGBoost classifier, real-price residual trainer, ensemble, recalibration
 ├── tools/                    # Operational P&L, gate evaluation, and edge diagnostic scripts
@@ -94,12 +96,15 @@ kalshi-trader mock
 # Collect Gemini L2 orderbook snapshots for ML training
 kalshi-trader collect-ob --once
 
-# Collect real Kalshi bid/ask quotes & settlements for residual modeling
-kalshi-trader collect-markets --once
+# Collect real Kalshi bid/ask quotes & settlements (supports multi-series, e.g. KXBTCD,KXHIGHNY)
+kalshi-trader collect-markets --once --series KXBTCD
 kalshi-trader collect-markets --stats
 
-# Train & backtest the real-price market-residual classifier (strictly vs real Kalshi asks + fees)
+# Train & backtest BOTH taker (7% fee) and passive maker (0-1.75% fee) fills vs real Kalshi quotes
 kalshi-trader train-residual --min-edge 0.05 --max-edge 0.25
+
+# Run one dry-run passive maker quote/cancel cycle (post-only resting bids, never crosses ask)
+DRY_RUN=1 kalshi-trader maker --once --series KXBTCD
 
 # Inspect live Kalshi KXBTCD strike pricing
 kalshi-trader sentiment

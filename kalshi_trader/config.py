@@ -67,6 +67,10 @@ class AppPaths:
         return self.data_dir / "daemon_trader.db"
 
     @property
+    def maker_trader_db(self) -> Path:
+        return self.data_dir / "maker_trader.db"
+
+    @property
     def orderbook_db(self) -> Path:
         return self.data_dir / "orderbook.db"
 
@@ -119,6 +123,47 @@ class AppPaths:
             config_dir=config_dir,
             data_dir=data_dir,
             model_dir=model_dir,
+        )
+
+
+@dataclass(frozen=True)
+class MakerConfig:
+    """Configuration for the passive maker / retail-flow harvesting strategy."""
+
+    dry_run: bool = True
+    maker_fee_rate: float = 0.0175            # Kalshi maker fee schedule (0.0 for zero-fee series)
+    min_maker_edge: float = 0.03              # minimum edge over bid + maker fee
+    max_edge: float = 0.25                    # anti-adverse-selection upper cap
+    min_spread_cents: int = 2                 # require >= 2c spread so passive bid sits inside/at book
+    improve_bid_cents: int = 1                # step 1c ahead of best bid when room exists (< ask - 1c)
+    min_bid_cents: int = 15                   # never buy cheap retail lottery tickets (<15c)
+    max_bid_cents: int = 92                   # cap resting bid (avoid 95c+ tail-risk traps)
+    longshot_yes_max_cents: int = 25          # prioritize selling overpriced YES longshots <= 25c
+    longshot_edge_discount: float = 0.01      # slight edge bonus for favorite-longshot NO bids
+    cancel_cutoff_mins: float = 5.0           # auto-cancel resting orders in final 5 min gamma zone
+    max_adverse_spot_move_usd: float = 150.0  # cancel resting bid if BTC moves $150 against us
+    max_open_maker_orders: int = 4            # max concurrent resting orders
+    stake_per_order_dollars: float = 3.00     # dollar budget per resting order
+    spike_ret_5m_threshold: float = 0.004     # 0.4% 5m move triggers spike-fade caution/bonus
+
+    @classmethod
+    def from_env(cls) -> "MakerConfig":
+        return cls(
+            dry_run=_env_bool("DRY_RUN", True),
+            maker_fee_rate=_env_float("MAKER_FEE_RATE", 0.0175),
+            min_maker_edge=_env_float("MIN_MAKER_EDGE", 0.03),
+            max_edge=_env_float("MAX_EDGE", 0.25),
+            min_spread_cents=_env_int("MAKER_MIN_SPREAD_CENTS", 2),
+            improve_bid_cents=_env_int("MAKER_IMPROVE_BID_CENTS", 1),
+            min_bid_cents=_env_int("MAKER_MIN_BID_CENTS", 15),
+            max_bid_cents=_env_int("MAKER_MAX_BID_CENTS", 92),
+            longshot_yes_max_cents=_env_int("MAKER_LONGSHOT_YES_MAX_CENTS", 25),
+            longshot_edge_discount=_env_float("MAKER_LONGSHOT_EDGE_DISCOUNT", 0.01),
+            cancel_cutoff_mins=_env_float("MAKER_CANCEL_CUTOFF_MINS", 5.0),
+            max_adverse_spot_move_usd=_env_float("MAKER_MAX_ADVERSE_SPOT_USD", 150.0),
+            max_open_maker_orders=_env_int("MAKER_MAX_OPEN_ORDERS", 4),
+            stake_per_order_dollars=_env_float("MAKER_STAKE_DOLLARS", 3.00),
+            spike_ret_5m_threshold=_env_float("MAKER_SPIKE_RET_5M", 0.004),
         )
 
 

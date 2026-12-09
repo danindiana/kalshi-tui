@@ -164,6 +164,8 @@ async def place_order_async(
     count: int,
     price_cents: int,
     client_order_id: str,
+    *,
+    post_only: bool = False,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "ticker": ticker,
@@ -173,8 +175,33 @@ async def place_order_async(
         "side": side.lower(),
         "count": count,
     }
+    if post_only:
+        body["post_only"] = True
     if side.upper() == "YES":
         body["yes_price"] = price_cents
     else:
         body["no_price"] = price_cents
     return await kalshi_post(session, signer, "/portfolio/orders", body)
+
+
+async def fetch_resting_orders(
+    session: aiohttp.ClientSession, signer
+) -> list[dict[str, Any]]:
+    data = await kalshi_get(
+        session, signer, "/portfolio/orders", params={"status": "resting"}
+    )
+    return data.get("orders", [])
+
+
+async def cancel_order_async(
+    session: aiohttp.ClientSession, signer, order_id: str
+) -> bool:
+    """Cancel a resting order asynchronously via DELETE /portfolio/orders/{order_id}."""
+    url = f"{KALSHI_BASE}/portfolio/orders/{order_id}"
+    headers = signer.auth_headers("DELETE", url)
+    try:
+        async with session.delete(url, headers=headers, timeout=_DEFAULT_TIMEOUT) as r:
+            r.raise_for_status()
+            return True
+    except Exception:
+        return False

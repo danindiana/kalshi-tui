@@ -3,8 +3,9 @@
 cli.py — Unified command-line interface for the Kalshi BTC trading monolith.
 
 Usage:
-  kalshi-trader trade        Run one timer-driven auto-trader cycle (use DRY_RUN=1 to simulate)
-  kalshi-trader daemon       Start the long-running asyncio trading daemon
+  kalshi-trader trade            Run one timer-driven auto-trader cycle (use DRY_RUN=1 to simulate)
+  kalshi-trader maker            Run passive maker / retail-flow harvesting loop (post-only bids)
+  kalshi-trader daemon           Start the long-running asyncio trading daemon
   kalshi-trader paper        Run an interactive paper-trading session
   kalshi-trader mock         Run one shadow/mock trading cycle against mock_trader.db
   kalshi-trader predict      Print live classifier prediction JSON (used by kalshi-tui)
@@ -28,6 +29,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("trade", help="Run one auto-trader cycle")
+    p_maker = sub.add_parser(
+        "maker", help="Run passive maker / retail-flow harvesting strategy (post-only bids)"
+    )
+    p_maker.add_argument("--once", action="store_true")
+    p_maker.add_argument("--interval", type=int, default=30)
+    p_maker.add_argument("--series", default="KXBTCD")
     sub.add_parser("daemon", help="Run the long-lived asyncio daemon")
 
     p_paper = sub.add_parser("paper", help="Run a paper-trading session")
@@ -76,6 +83,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "trade":
         from .auto_trader import run
         return run()
+
+    if args.command == "maker":
+        from .maker_runner import main as maker_main
+        m_args = ["--interval", str(args.interval), "--series", args.series]
+        if args.once:
+            m_args.append("--once")
+        return maker_main(m_args)
 
     if args.command == "daemon":
         from .daemon.daemon import run_daemon
