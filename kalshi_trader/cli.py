@@ -12,6 +12,7 @@ Usage:
   kalshi-trader collect-ob       Collect Gemini L2 order book snapshots to orderbook.db
   kalshi-trader collect-markets  Collect live Kalshi KXBTCD quotes & settlements to kalshi_markets.db
   kalshi-trader train-residual   Train & backtest real-price residual model on kalshi_markets.db
+  kalshi-trader scan-brackets    Scan Kalshi events for cross-bracket & monotonicity mispricings
   kalshi-trader sentiment        Show current Kalshi KXBTCD strike prices & volume
 """
 
@@ -68,6 +69,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--min-bets", type=int, default=50)
     p_res.add_argument("--gpu", action="store_true")
     p_res.add_argument("--force", action="store_true")
+
+    p_brk = sub.add_parser(
+        "scan-brackets",
+        help="Scan Kalshi open events for cross-bracket Dutch books & monotonicity mispricings",
+    )
+    p_brk.add_argument("--series", default="")
+    p_brk.add_argument("--all-open", action="store_true")
+    p_brk.add_argument("--max-events", type=int, default=100)
+    p_brk.add_argument("--min-skew", type=float, default=0.05)
+    p_brk.add_argument("--watch", action="store_true")
+    p_brk.add_argument("--interval", type=int, default=60)
+    p_brk.add_argument("--log-db", action="store_true")
+    p_brk.add_argument("--json", action="store_true")
 
     p_sent = sub.add_parser("sentiment", help="Display open Kalshi BTC strikes")
     p_sent.add_argument("--series", default="KXBTCD")
@@ -140,6 +154,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.force:
             res_args.append("--force")
         return res_main(res_args)
+
+    if args.command == "scan-brackets":
+        from .bracket_scanner import main as brk_main
+        b_args = [
+            "--max-events", str(args.max_events),
+            "--min-skew", str(args.min_skew),
+            "--interval", str(args.interval),
+        ]
+        if args.series:
+            b_args.extend(["--series", args.series])
+        if args.all_open:
+            b_args.append("--all-open")
+        if args.watch:
+            b_args.append("--watch")
+        if args.log_db:
+            b_args.append("--log-db")
+        if args.json:
+            b_args.append("--json")
+        return brk_main(b_args)
 
     if args.command == "sentiment":
         from .kalshi_client import analyze_sentiment

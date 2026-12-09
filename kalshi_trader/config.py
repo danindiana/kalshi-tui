@@ -79,6 +79,10 @@ class AppPaths:
         return self.data_dir / "kalshi_markets.db"
 
     @property
+    def bracket_scans_db(self) -> Path:
+        return self.data_dir / "bracket_scans.db"
+
+    @property
     def hwm_json(self) -> Path:
         return self.data_dir / "hwm.json"
 

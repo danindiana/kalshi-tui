@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.0 — Cross-Bracket & Monotonicity Mispricing Scanner
+
+- **Cross-Bracket & Monotonicity Scanner (`kalshi_trader/bracket_scanner.py`)**: Model-free scanner querying Kalshi's public `/events?status=open&with_nested_markets=true` (no auth required) to detect:
+  - Cumulative ladder monotonicity arbitrage (`yes_ask(K1) + no_ask(K2) + fees < $1.00`, guaranteed ≥$1.00 payout + $2.00 middle jackpot) and live-bid curve inversions (`MAKER`).
+  - Mutually-exclusive partition Dutch books: Long-All-YES (guarded by `is_collectively_exhaustive()` so non-exhaustive named-candidate lists never emit false arbs) and Long-All-NO (valid on any mutually exclusive event where `sum(no_ask + fee) < N - 1`).
+  - Retail partition sum-skew alerts (`|sum(yes_mid) - 1.00| >= 5c` with tight spreads) highlighting overpriced retail brackets to fade passively.
+- **CLI, Storage & Diagram**: Added `kalshi-trader scan-brackets [--series ...] [--all-open] [--watch] [--log-db] [--json]`, `bracket_scans.db`, `diagrams/monolith/06_bracket_mispricing_scanner.png`, and 10 new unit tests.
+
 ## 2.2.0 — Passive Maker / Retail-Flow Harvesting Strategy
 
 - **Passive Maker Strategy (`kalshi_trader/maker_strategy.py`)**: Never-cross-spread (`bid < ask`, `post_only`) resting-bid pricer that harvests retail favorite-longshot bias (selling overpriced ≤25¢ YES lottery tickets via passive NO bids while blocking <15¢ longshot buys), accounts for Kalshi's maker fee schedule (0–1.75%), and enforces adverse-selection cancel triggers (5m gamma expiry cutoff, $150 adverse spot move, or vanished edge).

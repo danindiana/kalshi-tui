@@ -6,7 +6,7 @@ A unified, full-stack automated trading and monitoring suite for Kalshi `KXBTCD`
 - **Unified Python Trading Engine** (`kalshi_trader/`, CLI `kalshi-trader`) — timer-driven auto-trader, long-lived asyncio daemon, isolated mock/shadow trader, interactive paper trader, Gemini L2 orderbook collector, and live Kalshi orderbook conviction gate.
 - **ML Training & Recalibration Pipeline** (`training/`) — directional XGBoost + isotonic calibration (`CalibratedXGB`), 3-bucket horizon ensemble (`early`/`mid`/`late`), OB-coverage-gated weekly auto-retrainer, and per-side recalibration tools.
 - **Diagnostics & Reporting** (`tools/`) — trade/run history viewers, mock-trading gate evaluator, edge landscape diagnostics, and out-of-sample drift checker.
-- **Portable Systemd Units, Diagrams & Postmortems** (`systemd/`, `diagrams/`, `postmortems/`, `docs/`) — user-scoped systemd templates, 37 Graphviz architecture/gate-flow diagrams, and candid engineering postmortems documenting prior Claude build failures and empirical P&L findings.
+- **Portable Systemd Units, Diagrams & Postmortems** (`systemd/`, `diagrams/`, `postmortems/`, `docs/`) — user-scoped systemd templates, 38 Graphviz architecture/gate-flow diagrams, and candid engineering postmortems documenting prior Claude build failures and empirical P&L findings.
 
 ---
 
@@ -32,6 +32,7 @@ kalshi-tui/
 │   ├── market_collector.py   # Real-time Kalshi multi-series bid/ask & settlement collector
 │   ├── maker_strategy.py     # Passive maker / favorite-longshot retail-flow quoting & cancel rules
 │   ├── maker_runner.py       # Post-only resting-bid execution loop (maker_trader.db)
+│   ├── bracket_scanner.py    # Cross-bracket Dutch-book, partition skew & ladder monotonicity scanner
 │   └── daemon/               # Asyncio supervisor (persistent aiohttp, aiosqlite WAL, state machine)
 ├── training/                 # XGBoost classifier, real-price residual trainer, ensemble, recalibration
 ├── tools/                    # Operational P&L, gate evaluation, and edge diagnostic scripts
@@ -105,6 +106,10 @@ kalshi-trader train-residual --min-edge 0.05 --max-edge 0.25
 
 # Run one dry-run passive maker quote/cancel cycle (post-only resting bids, never crosses ask)
 DRY_RUN=1 kalshi-trader maker --once --series KXBTCD
+
+# Scan open Kalshi events for model-free cross-bracket & monotonicity mispricings (no auth required)
+kalshi-trader scan-brackets --all-open --max-events 100
+kalshi-trader scan-brackets --series KXBTCD,KXETHUSD,KXHIGHNY,KXHIGHCHI --watch --log-db
 
 # Inspect live Kalshi KXBTCD strike pricing
 kalshi-trader sentiment

@@ -1,0 +1,41 @@
+digraph BracketScanner {
+    graph [bgcolor="#0d1117", pad="0.4", nodesep="0.45", ranksep="0.6", fontname="DejaVu Sans", label="Kalshi Cross-Bracket & Monotonicity Mispricing Scanner (v2.3.0)", labelloc="t", fontsize=17, fontcolor="#ffa657"];
+    node  [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=9.5, color="#30363d", fillcolor="#161b22", fontcolor="#e6edf3", margin="0.16,0.09"];
+    edge  [color="#8b949e", fontname="DejaVu Sans", fontsize=8.5, fontcolor="#8b949e", arrowsize=0.8];
+
+    fetch [label="Public /events?status=open&with_nested_markets=true\n(Specific --series or --all-open across Kalshi;\nzero auth required)", color="#58a6ff", fillcolor="#0d2238"];
+    split [shape=diamond, label="Event Structure:\nmutually_exclusive?", color="#d29922", fillcolor="#2b2109"];
+
+    subgraph cluster_ladder {
+        label="Cumulative Threshold Ladders (e.g. KXBTCD, KXETHUSD)";
+        style="rounded"; color="#a371f7"; fontcolor="#d2a8ff";
+        l_rule [label="Mathematical Invariant:\nFor K1 < K2 ('greater'), P(>K1) >= P(>K2)\nBUY YES(K1) + NO(K2) pays >= $1.00\n($2.00 jackpot if spot in (K1, K2])", color="#a371f7", fillcolor="#211636"];
+        l_arb  [label="[ARB] Taker Monotonicity Arb\nyes_ask(K1) + no_ask(K2) + taker_fees < $1.00", color="#3fb950", fillcolor="#0f291e"];
+        l_mkr  [label="[MAKER] Curve Inversion\nyes_mid(K2) > yes_mid(K1) + 2c\nPassive maker cost < $1.00", color="#d29922", fillcolor="#2b2109"];
+        l_rule -> l_arb;
+        l_rule -> l_mkr;
+    }
+
+    subgraph cluster_partition {
+        label="Mutually Exclusive Partitions (e.g. KXHIGH*, CPI, Fed Brackets)";
+        style="rounded"; color="#f78166"; fontcolor="#ffa657";
+        p_rule [label="Mathematical Invariant:\nExactly 1 of N brackets settles YES\nsum(true_prob_i) == 1.00", color="#f78166", fillcolor="#2c1610"];
+        p_yes  [label="[ARB] Long-All-YES Dutch Book\nsum(yes_ask_i + fee_i) < $1.00\n(Pays $1.00 guaranteed)", color="#3fb950", fillcolor="#0f291e"];
+        p_no   [label="[ARB] Long-All-NO Dutch Book\nsum(no_ask_i + fee_i) < $(N-1)\n(Pays $(N-1) guaranteed)", color="#3fb950", fillcolor="#0f291e"];
+        p_skew [label="[SKEW] Retail Partition Sum Skew\n|sum(yes_mid_i) - 1.00| >= 5c\n(Fade overpriced brackets as passive maker)", color="#d29922", fillcolor="#2b2109"];
+        p_rule -> p_yes;
+        p_rule -> p_no;
+        p_rule -> p_skew;
+    }
+
+    out [label="Ranked Output (ARB > MAKER > SKEW)\nCLI Table / --json / bracket_scans.db", color="#39d353", fillcolor="#0d2614"];
+
+    fetch -> split;
+    split -> l_rule [label="False\n(Cumulative)"];
+    split -> p_rule [label="True\n(MECE Partition)"];
+    l_arb -> out;
+    l_mkr -> out;
+    p_yes -> out;
+    p_no -> out;
+    p_skew -> out;
+}
