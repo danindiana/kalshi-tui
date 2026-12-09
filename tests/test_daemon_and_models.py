@@ -164,9 +164,13 @@ class TestDaemonModelsAndCli(unittest.TestCase):
             p_avg = predict_proba_ensemble(ens, X, 15.0, vote="avg")
             self.assertAlmostEqual(float(p_avg[0]), (0.70 + 0.55 + 0.30) / 3.0, places=4)
 
-            # Single-model load
+            # Single-model load + legacy `.iso`-only attribute compatibility
             single = load_classifier(mdir / "classifier_early.pkl")
             self.assertAlmostEqual(float(single.predict_proba(X)[0, 1]), 0.70, places=4)
+            legacy = CalibratedXGB.__new__(CalibratedXGB)
+            legacy.clf = _DummyClf(0.66)
+            legacy.iso = _IdentityCal()
+            self.assertAlmostEqual(float(legacy.predict_proba(X)[0, 1]), 0.66, places=4)
 
     def test_cli_subcommands_parse(self):
         parser = build_parser()

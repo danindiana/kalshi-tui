@@ -75,10 +75,38 @@ CREATE TABLE IF NOT EXISTS mock_trades (
 """
 
 
+def _ensure_columns(con: sqlite3.Connection, table: str, cols: dict[str, str]) -> None:
+    existing = {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, col_type in cols.items():
+        if col not in existing:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+
+
 def open_mock_db(db_path: Path, start_balance: float = 100.0) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(db_path))
     con.executescript(_MOCK_SCHEMA)
+    _ensure_columns(
+        con,
+        "mock_runs",
+        {
+            "macd_hist": "REAL",
+            "ob_staleness_s": "REAL",
+            "ob_imbalance": "REAL",
+            "ob_spread_bps": "REAL",
+            "opps_after_gates": "INTEGER DEFAULT 0",
+        },
+    )
+    _ensure_columns(
+        con,
+        "mock_trades",
+        {
+            "current_price": "REAL",
+            "mins_to_expiry": "REAL",
+            "settled_at": "TEXT",
+            "settlement_result": "TEXT",
+        },
+    )
     con.execute(
         "INSERT OR IGNORE INTO mock_config (key, value) VALUES ('virtual_balance', ?)",
         (str(start_balance),),

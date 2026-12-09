@@ -28,16 +28,24 @@ DEFAULT_MODEL_NAME = "classifier_model.pkl"
 class CalibratedXGB:
     """
     Canonical wrapper around an XGBoost/GBT classifier plus an isotonic
-    calibrator, matching the pickled production artifact interface.
+    calibrator, compatible with both legacy pickled artifacts (`.iso`) and
+    new artifacts (`.calibrator`).
     """
 
     def __init__(self, clf: Any, calibrator: Any):
         self.clf = clf
         self.calibrator = calibrator
+        self.iso = calibrator
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         raw = self.clf.predict_proba(X)[:, 1]
-        p = np.clip(self.calibrator.predict(raw), 0.001, 0.999)
+        cal = getattr(self, "calibrator", None)
+        if cal is None:
+            cal = getattr(self, "iso", None)
+        if cal is not None:
+            p = np.clip(cal.predict(raw), 0.001, 0.999)
+        else:
+            p = np.clip(raw, 0.001, 0.999)
         return np.column_stack([1.0 - p, p])
 
 
