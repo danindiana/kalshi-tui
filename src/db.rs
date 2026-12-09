@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::app::{Outcome, Prediction, PredictionSide};
 
@@ -24,6 +25,7 @@ pub fn open() -> Result<Connection> {
     let path = db_path();
     std::fs::create_dir_all(path.parent().unwrap())?;
     let conn = Connection::open(&path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          CREATE TABLE IF NOT EXISTS predictions (
@@ -93,7 +95,9 @@ pub fn try_open_trader_db() -> Option<Connection> {
     if !path.exists() {
         return None;
     }
-    Connection::open(&path).ok()
+    let conn = Connection::open(&path).ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    Some(conn)
 }
 
 pub fn load_auto_trades(conn: &Connection) -> Result<Vec<crate::app::AutoTradeRecord>> {

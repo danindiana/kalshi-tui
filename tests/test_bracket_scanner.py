@@ -96,11 +96,11 @@ class TestBracketScanner(unittest.TestCase):
         self.assertGreater(res[0].maker_net_profit, 0.05)
 
     def test_partition_dutch_book_all_yes(self):
-        # 3 mutually-exclusive weather brackets whose YES asks sum to 0.85 (+ ~4c fees = 0.89 < $1.00)
+        # 3 contiguous mutually-exclusive weather brackets whose YES asks sum to 0.85 (+ ~4c fees = 0.89 < $1.00)
         mkts = [
-            _mk("KXHIGHNY-B1", event="KXHIGHNY-26DEC09", series="KXHIGHNY", strike_type="less", yes_bid=0.23, yes_ask=0.25),
-            _mk("KXHIGHNY-B2", event="KXHIGHNY-26DEC09", series="KXHIGHNY", strike_type="between", yes_bid=0.33, yes_ask=0.35),
-            _mk("KXHIGHNY-B3", event="KXHIGHNY-26DEC09", series="KXHIGHNY", strike_type="greater", yes_bid=0.23, yes_ask=0.25),
+            _mk("KXHIGHNY-B1", event="KXHIGHNY-26DEC09", series="KXHIGHNY", strike_type="less", cap=60.0, yes_bid=0.23, yes_ask=0.25),
+            _mk("KXHIGHNY-B2", event="KXHIGHNY-26DEC09", series="KXHIGHNY", strike_type="between", floor=61.0, cap=64.0, yes_bid=0.33, yes_ask=0.35),
+            _mk("KXHIGHNY-B3", event="KXHIGHNY-26DEC09", series="KXHIGHNY", strike_type="greater", floor=65.0, yes_bid=0.23, yes_ask=0.25),
         ]
         res = detect_partition_mispricings("KXHIGHNY-26DEC09", mkts, mutually_exclusive=True)
         self.assertEqual(len(res), 1)

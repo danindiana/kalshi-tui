@@ -42,10 +42,7 @@ async def kalshi_get(
             async with session.get(
                 url, headers=headers, params=params, timeout=_DEFAULT_TIMEOUT
             ) as r:
-                if r.status >= 400:
-                    if not is_retryable_status(r.status):
-                        r.raise_for_status()
-                    r.raise_for_status()
+                r.raise_for_status()
                 return await r.json()
         except aiohttp.ClientResponseError as exc:
             if not is_retryable_status(exc.status):
@@ -118,12 +115,12 @@ async def fetch_balance(session: aiohttp.ClientSession, signer) -> tuple[float, 
 
 async def fetch_positions(
     session: aiohttp.ClientSession, signer
-) -> tuple[dict[str, int], dict[str, float]]:
-    """Return (market_positions {ticker: signed_int}, cost_by_event {event: dollars})."""
+) -> tuple[dict[str, int], dict[str, float], bool]:
+    """Return (market_positions, cost_by_event, ok). ok=False lets callers fail closed (H-3)."""
     try:
         payload = await kalshi_get(session, signer, "/portfolio/positions")
     except Exception:
-        return {}, {}
+        return {}, {}, False
 
     market_pos: dict[str, int] = {}
     for mp in payload.get("market_positions", []):
@@ -138,7 +135,17 @@ async def fetch_positions(
         if ev_tkr:
             cost_by_event[ev_tkr] = float(ev.get("total_cost_dollars", 0) or 0)
 
-    return market_pos, cost_by_event
+    return market_pos, cost_by_event, True
+
+
+async def fetch_fills(
+    session: aiohttp.ClientSession, signer, ticker: str | None = None
+) -> list[dict[str, Any]]:
+    params = {"limit": "200"}
+    if ticker:
+        params["ticker"] = ticker
+    data = await kalshi_get(session, signer, "/portfolio/fills", params=params)
+    return data.get("fills", [])
 
 
 async def fetch_markets(session: aiohttp.ClientSession, signer) -> list[dict[str, Any]]:

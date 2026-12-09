@@ -20,6 +20,7 @@ from typing import Any
 from .auth import KalshiSigner
 from .auto_trader import check_trading_window, run_classifier
 from .config import KALSHI_BASE, AppPaths, TradingConfig
+from .fees import kalshi_taker_fee, normalize_kalshi_price
 from .risk import compute_dynamic_limits, size_order_contracts
 
 _PAPER_SCHEMA = """
@@ -57,29 +58,33 @@ CREATE TABLE IF NOT EXISTS paper_trades (
 
 def _open_paper_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=5.0)
+    con.execute("PRAGMA busy_timeout=5000")
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(_PAPER_SCHEMA)
     con.commit()
     return con
 
 
-def normalize_price_dollars(mkt: dict[str, Any], side: str) -> float:
-    """Extract YES/NO ask price in dollars, normalizing cent fields if needed."""
+def normalize_price_dollars(mkt: dict[str, Any], side: str, quote_type: str = "ask") -> float:
+    """Extract YES/NO bid or ask price in dollars safely by unit (H-14)."""
     side_low = side.lower()
-    dollar_key = f"{side_low}_ask_dollars"
-    cent_key = f"{side_low}_ask"
-    if mkt.get(dollar_key) is not None:
-        return float(mkt[dollar_key] or 0.0)
-    raw = float(mkt.get(cent_key, 0.0) or 0.0)
-    return raw / 100.0 if raw > 1.0 else raw
+    val = normalize_kalshi_price(mkt, f"{side_low}_{quote_type}_dollars", f"{side_low}_{quote_type}")
+    return float(val) if val is not None else 0.0
 
 
 def _fetch_mtm_positions(
-    paper_trades: list[dict[str, Any]], signer: KalshiSigner
+    paper_trades: list[dict[str, Any]],
+    signer: KalshiSigner,
+    last_known: dict[str, dict[str, float]] | None = None,
 ) -> tuple[float, float, float, list[dict[str, Any]]]:
-    """Fetch mark-to-market valuations for open paper positions in a single pass."""
+    """
+    Fetch mark-to-market valuations for open paper positions at exit BID prices
+    (M-14: longs exit at bid, not ask) and hold last known price on fetch error
+    instead of marking to 0.0.
+    """
     price_cache: dict[str, dict[str, float]] = {}
+    fallback = last_known if last_known is not None else {}
     pos_list: list[dict[str, Any]] = []
     total_cost = 0.0
     total_mtm = 0.0
@@ -92,12 +97,18 @@ def _fetch_mtm_positions(
                 r = signer.get(f"{KALSHI_BASE}/markets/{ticker}")
                 r.raise_for_status()
                 mkt = r.json().get("market", {})
-                price_cache[ticker] = {
-                    "yes": normalize_price_dollars(mkt, "yes"),
-                    "no": normalize_price_dollars(mkt, "no"),
+                yes_b = normalize_kalshi_price(mkt, "yes_bid_dollars", "yes_bid")
+                no_b = normalize_kalshi_price(mkt, "no_bid_dollars", "no_bid")
+                prices = {
+                    "yes": float(yes_b) if yes_b is not None else fallback.get(ticker, {}).get("yes", pos["price_cents"] / 100.0),
+                    "no": float(no_b) if no_b is not None else fallback.get(ticker, {}).get("no", pos["price_cents"] / 100.0),
                 }
+                price_cache[ticker] = prices
+                fallback[ticker] = prices
             except Exception:
-                price_cache[ticker] = {"yes": 0.0, "no": 0.0}
+                # Hold last known mark instead of fake total loss (M-14)
+                entry_d = pos["price_cents"] / 100.0
+                price_cache[ticker] = fallback.get(ticker, {"yes": entry_d, "no": entry_d})
 
         cur = price_cache[ticker][side]
         pos_cost = float(pos["cost_dollars"])
@@ -125,6 +136,7 @@ def _resolve_settlements(
     con: sqlite3.Connection,
     signer: KalshiSigner,
     paper_trades: list[dict[str, Any]],
+    fee_rate: float = 0.07,
 ) -> tuple[int, int, int]:
     wins = losses = pending = 0
     resolved_tickers: dict[str, str] = {}
@@ -134,6 +146,8 @@ def _resolve_settlements(
         side = trade["side"].lower()
         count = int(trade["count"])
         cost = float(trade["cost_dollars"])
+        entry_price = float(trade["price_cents"]) / 100.0
+        fee = kalshi_taker_fee(entry_price, count, fee_rate)
 
         if ticker not in resolved_tickers:
             try:
@@ -147,7 +161,7 @@ def _resolve_settlements(
         result = resolved_tickers[ticker]
         if result in ("yes", "no"):
             won = result == side
-            pnl = (count * 1.0 - cost) if won else -cost
+            pnl = (count * 1.0 - cost - fee) if won else (-cost - fee)
             status = "win" if won else "loss"
             if won:
                 wins += 1
@@ -225,7 +239,8 @@ def run_paper_session(
         print(f"[FAIL] Auth error: {exc}")
         return 1
 
-    con = _open_paper_db(paths.auto_trader_db)
+    # M-14: Keep paper sessions isolated in paper_trader.db, never writing to live auto_trader.db
+    con = _open_paper_db(paths.paper_trader_db)
     cur = con.execute(
         "INSERT INTO paper_sessions (started_at, initial_bal, max_cycles, max_trades) "
         "VALUES (?,?,?,?)",
@@ -344,6 +359,7 @@ def run_paper_session(
         # Wait for settlement with MTM STATUS updates for the Ratatui wizard
         if paper_trades and last_settlement_utc is not None:
             poll_secs = 30
+            last_known_marks: dict[str, dict[str, float]] = {}
             while True:
                 now = datetime.now(timezone.utc)
                 remaining = (last_settlement_utc - now).total_seconds()
@@ -352,7 +368,7 @@ def run_paper_session(
                 if remaining > 0:
                     try:
                         cost, mtm, unrlzd, pos_list = _fetch_mtm_positions(
-                            paper_trades, signer
+                            paper_trades, signer, last_known=last_known_marks
                         )
                         print(
                             f"[MTM]  cost=${cost:.2f}  mtm=${mtm:.2f}  "
@@ -383,7 +399,7 @@ def run_paper_session(
                     time.sleep(max(1.0, min(poll_secs, 90 - since_close + 5)))
 
         wins, losses, pending = (
-            _resolve_settlements(con, signer, paper_trades)
+            _resolve_settlements(con, signer, paper_trades, fee_rate=cfg.taker_fee_rate)
             if paper_trades
             else (0, 0, 0)
         )

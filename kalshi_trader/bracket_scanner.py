@@ -45,15 +45,7 @@ from typing import Any, Optional
 import requests
 
 from .config import KALSHI_BASE, AppPaths
-from .maker_strategy import kalshi_maker_fee
-
-
-def kalshi_taker_fee(price: float, contracts: int = 1, fee_rate: float = 0.07) -> float:
-    """Kalshi parabolic taker fee: ceil_cent(fee_rate * contracts * p * (1 - p))."""
-    if price <= 0.0 or price >= 1.0 or contracts <= 0 or fee_rate <= 0.0:
-        return 0.0
-    raw_cents = fee_rate * contracts * price * (1.0 - price) * 100.0
-    return math.ceil(raw_cents - 1e-12) / 100.0
+from .fees import kalshi_maker_fee, kalshi_taker_fee, normalize_kalshi_price
 
 
 @dataclass(frozen=True)
@@ -100,20 +92,7 @@ class MispricingOpportunity:
 
 
 def _norm_price(mkt: dict[str, Any], dollar_key: str, cent_key: str) -> Optional[float]:
-    if mkt.get(dollar_key) is not None:
-        try:
-            v = float(mkt[dollar_key])
-            return v if 0.0 <= v <= 1.0 else None
-        except (ValueError, TypeError):
-            pass
-    if mkt.get(cent_key) is not None:
-        try:
-            raw = float(mkt[cent_key])
-            v = raw / 100.0 if raw > 1.0 else raw
-            return v if 0.0 <= v <= 1.0 else None
-        except (ValueError, TypeError):
-            pass
-    return None
+    return normalize_kalshi_price(mkt, dollar_key, cent_key)
 
 
 def _opt_float(val: Any) -> Optional[float]:
@@ -322,22 +301,52 @@ def detect_monotonicity_mispricings(
 
 def is_collectively_exhaustive(markets: list[BracketMarket]) -> bool:
     """
-    Return True only if the brackets cover 100% of outcomes:
-      - Numeric partition with both a lower tail ('less') and upper tail ('greater'), OR
-      - Explicit catch-all bracket ('other', 'none of', 'someone else').
+    Return True only if the brackets cover 100% of outcomes (M-12):
+      - Explicit catch-all bracket ('other', 'none of the', 'someone else', 'no one'), OR
+      - Numeric partition with lower tail ('less'), contiguous interior 'between'
+        brackets (no interior gaps), and upper tail ('greater').
     Named-candidate lists without a catch-all are mutually exclusive (<=1 winner)
     but NOT exhaustive (0 winners possible), so Long-All-YES is NOT risk-free.
     """
-    types = {m.strike_type for m in markets}
-    has_lower = bool(types & {"less", "less_or_equal"})
-    has_upper = bool(types & {"greater", "greater_or_equal"})
-    if has_lower and has_upper:
-        return True
     for m in markets:
         t = m.title.lower()
         if any(k in t for k in ("other", "none of the", "someone else", "no one")):
             return True
-    return False
+
+    lowers = [
+        m for m in markets
+        if m.strike_type in ("less", "less_or_equal") and m.cap_strike is not None
+    ]
+    uppers = [
+        m for m in markets
+        if m.strike_type in ("greater", "greater_or_equal") and m.floor_strike is not None
+    ]
+    if not lowers or not uppers:
+        return False
+
+    betweens = sorted(
+        (
+            m for m in markets
+            if m.strike_type == "between"
+            and m.floor_strike is not None
+            and m.cap_strike is not None
+        ),
+        key=lambda m: float(m.floor_strike),  # type: ignore[arg-type]
+    )
+
+    # Verify contiguous coverage from lower tail through all interior brackets to upper tail.
+    # Allow <= 1.01 step for Kalshi's integer-degree / discrete-unit brackets (e.g. <=60, 61-62).
+    covered_up_to = max(float(m.cap_strike) for m in lowers)  # type: ignore[arg-type]
+    for b in betweens:
+        b_floor = float(b.floor_strike)  # type: ignore[arg-type]
+        b_cap = float(b.cap_strike)      # type: ignore[arg-type]
+        if b_floor > covered_up_to + 1.01:
+            return False
+        if b_cap > covered_up_to:
+            covered_up_to = b_cap
+
+    min_upper = min(float(m.floor_strike) for m in uppers)  # type: ignore[arg-type]
+    return min_upper <= covered_up_to + 1.01
 
 
 def detect_partition_mispricings(
@@ -469,7 +478,7 @@ def detect_partition_mispricings(
                 OpportunityLeg(
                     m.ticker,
                     side,
-                    float(m.no_ask if side == "NO" else m.yes_ask or 0.0),
+                    float((m.no_ask if side == "NO" else m.yes_ask) or 0.0),
                     m.no_bid if side == "NO" else m.yes_bid,
                     m.floor_strike,
                 )
@@ -601,7 +610,8 @@ def fetch_open_events(
 def init_scan_db(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or AppPaths.from_env().bracket_scans_db
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(path))
+    con = sqlite3.connect(str(path), timeout=5.0)
+    con.execute("PRAGMA busy_timeout=5000")
     con.execute("PRAGMA journal_mode=WAL")
     con.execute(
         """

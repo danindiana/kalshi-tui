@@ -39,10 +39,11 @@ import pandas as pd
 from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 
-from kalshi_trader.config import AppPaths, MakerConfig
+from kalshi_trader.config import AppPaths, MakerConfig, TradingConfig
+from kalshi_trader.fees import kalshi_maker_fee, kalshi_taker_fee
+from kalshi_trader.gates import evaluate_strike_gates
 from kalshi_trader.maker_strategy import (
     compute_maker_quote,
-    kalshi_maker_fee,
     should_cancel_resting_order,
 )
 from kalshi_trader.model_loader import ResidualXGB, _logit
@@ -71,21 +72,10 @@ OB_RESIDUAL_FEATURES = [
 ]
 
 
-def kalshi_taker_fee(price: float, contracts: int = 1, fee_rate: float = 0.07) -> float:
-    """
-    Kalshi parabolic taker fee schedule:
-      ceil_to_cent(fee_rate * contracts * p * (1 - p))
-    Returns fee in dollars.
-    """
-    if price <= 0.0 or price >= 1.0 or contracts <= 0 or fee_rate <= 0.0:
-        return 0.0
-    raw_cents = fee_rate * contracts * price * (1.0 - price) * 100.0
-    return math.ceil(raw_cents - 1e-12) / 100.0
-
-
 def load_joined_dataset(
     db_path: Path,
     *,
+    series_ticker: str | None = "KXBTCD",
     min_horizon_mins: float = 5.0,
     max_horizon_mins: float = 95.0,
 ) -> pd.DataFrame:
@@ -95,20 +85,30 @@ def load_joined_dataset(
             f"Market snapshot DB not found at {db_path}. "
             "Run `kalshi-trader collect-markets` to gather real quotes first."
         )
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=5.0)
     try:
+        con.execute("PRAGMA busy_timeout=5000")
+        cols = {r[1] for r in con.execute("PRAGMA table_info(market_snapshots)").fetchall()}
+        params: list[Any] = [min_horizon_mins, max_horizon_mins]
+        series_clause = ""
+        if series_ticker is not None and "series_ticker" in cols:
+            series_clause = "AND s.series_ticker = ?"
+            params.append(series_ticker.strip().upper())
+
         df = pd.read_sql_query(
-            """
+            f"""
             SELECT s.*, st.result
             FROM market_snapshots s
             JOIN market_settlements st ON st.ticker = s.ticker
             WHERE st.result IN ('yes', 'no')
+              AND s.yes_mid IS NOT NULL
               AND s.yes_mid > 0.01 AND s.yes_mid < 0.99
               AND s.mins_to_expiry >= ? AND s.mins_to_expiry <= ?
+              {series_clause}
             ORDER BY s.close_time_ms ASC, s.captured_at_ms ASC
             """,
             con,
-            params=(min_horizon_mins, max_horizon_mins),
+            params=tuple(params),
         )
     finally:
         con.close()
@@ -117,9 +117,12 @@ def load_joined_dataset(
         return df
 
     df["y"] = (df["result"].str.lower() == "yes").astype(np.int32)
-    df["spread"] = df["spread"].fillna(
-        (df["yes_ask"].fillna(df["yes_mid"]) - df["yes_bid"].fillna(df["yes_mid"])).clip(lower=0.0)
-    )
+    # M-9: Never impute missing spread as 0.0 (which falsely signals peak liquidity).
+    # Compute spread only when both bid and ask exist; leave missing spreads as NaN
+    # so XGBoost handles missingness natively.
+    both_sides = df["yes_bid"].notna() & df["yes_ask"].notna()
+    computed_spread = (df["yes_ask"] - df["yes_bid"]).clip(lower=0.0)
+    df["spread"] = df["spread"].where(df["spread"].notna(), computed_spread.where(both_sides, np.nan))
     for col in ("volume_24h", "open_interest"):
         df[col] = np.log1p(df[col].fillna(0.0).clip(lower=0.0))
     return df
@@ -229,11 +232,13 @@ def backtest_real_prices(
     max_contract_cents: float = 95.0,
     skip_bearish_yes_below: bool = True,
     fee_rate: float = 0.07,
+    cfg: TradingConfig | None = None,
 ) -> dict[str, Any]:
     """
     Evaluate model predictions on REAL historical Kalshi `yes_ask` / `no_ask`
-    quotes with Kalshi taker fees. Deduplicates to at most one simulated 1-contract
-    fill per (ticker, side) using the first qualifying snapshot chronologically.
+    quotes with Kalshi taker fees through the EXACT production gate path
+    (`gates.evaluate_strike_gates`, C-3). Deduplicates to at most one simulated
+    1-contract fill per (ticker, side) using the first qualifying snapshot chronologically.
     """
     if df_test.empty:
         return {
@@ -249,6 +254,17 @@ def backtest_real_prices(
             "avg_net_ev": 0.0,
         }
 
+    gate_cfg = cfg or TradingConfig(
+        min_edge=min_edge,
+        max_edge=max_edge,
+        min_conviction=min_conviction,
+        min_contract_cents=min_contract_cents,
+        max_contract_cents=max_contract_cents,
+        skip_bearish_yes_below=skip_bearish_yes_below,
+        taker_fee_rate=fee_rate,
+    )
+    eff_fee_rate = gate_cfg.taker_fee_rate if cfg is not None else fee_rate
+
     X_te = df_test[feature_cols].astype("float32").values
     probs = model.predict_proba(X_te)[:, 1]
 
@@ -256,38 +272,40 @@ def backtest_real_prices(
     bets = wins = losses = 0
     gross_pnl = total_fees = total_cost = 0.0
 
-    for idx, row in df_test.iterrows():
-        clf_prob = float(probs[idx])
-        conviction = abs(clf_prob - 0.5)
-        if conviction < min_conviction:
-            continue
-
+    for pos, (_, row) in enumerate(df_test.iterrows()):
+        clf_prob = float(probs[pos])
         if clf_prob > 0.5:
             side = "YES"
             model_prob = clf_prob
             ask = row["yes_ask"]
-            if pd.isna(ask) or ask <= 0.0 or ask >= 1.0:
-                continue
-            ask_price = float(ask)
-            if skip_bearish_yes_below and float(row["strike"]) <= float(row["spot_price"]):
-                continue
         else:
             side = "NO"
             model_prob = 1.0 - clf_prob
             ask = row["no_ask"]
-            if pd.isna(ask) or ask <= 0.0 or ask >= 1.0:
-                continue
-            ask_price = float(ask)
 
-        cents = round(ask_price * 100.0)
-        if cents < min_contract_cents or cents >= max_contract_cents:
+        if pd.isna(ask) or float(ask) <= 0.0 or float(ask) >= 1.0:
             continue
+        ask_price = float(ask)
 
-        fee = kalshi_taker_fee(ask_price, contracts=1, fee_rate=fee_rate)
+        fee = kalshi_taker_fee(ask_price, contracts=1, fee_rate=eff_fee_rate)
         edge = model_prob - (ask_price + fee)
-        if edge < min_edge:
-            continue
-        if max_edge > 0 and edge > max_edge:
+
+        macd_hist = 0.0 if pd.isna(row.get("macd_hist")) else float(row["macd_hist"])
+        decision = evaluate_strike_gates(
+            strike=float(row["strike"]),
+            current_price=float(row["spot_price"]),
+            clf_prob=clf_prob,
+            side=side,
+            model_prob=model_prob,
+            market_price=ask_price,
+            edge=edge,
+            macd_line=macd_hist,
+            macd_signal=0.0,
+            macd_hist=macd_hist,
+            cfg=gate_cfg,
+            check_orderbook=False,
+        )
+        if not decision.allowed:
             continue
 
         key = (str(row["ticker"]), side)
@@ -481,7 +499,8 @@ def train_and_evaluate(
         )
 
     feature_cols = select_feature_columns(df)
-    df = df.dropna(subset=feature_cols + ["y"]).reset_index(drop=True)
+    required_cols = [c for c in feature_cols if c != "spread"] + ["y"]
+    df = df.dropna(subset=required_cols).reset_index(drop=True)
     df_train, df_val, df_test = split_by_expiry_chronological(df)
 
     model = fit_residual_model(df_train, df_val, feature_cols, use_gpu=use_gpu)

@@ -137,7 +137,10 @@ async def execute_strategy_cycle(
     for msg in trend_logs:
         print(msg)
 
-    open_pos, expiry_cost = await fetch_positions(http_session, signer)
+    open_pos, expiry_cost, pos_ok = await fetch_positions(http_session, signer)
+    if not pos_ok:
+        print("[STOP] Positions API unavailable — failing closed (H-3)")
+        return
     opps, rec_logs = reconcile_positions(opps, open_pos, cfg)
     for msg in rec_logs:
         print(msg)
@@ -182,6 +185,7 @@ async def execute_strategy_cycle(
             max_stake=limits.max_stake,
             remaining_run_budget=limits.max_run - total_staked,
             max_yes_stake_dollars=cfg.max_yes_stake_dollars,
+            fee_rate=cfg.taker_fee_rate,
         )
         if count <= 0:
             continue
@@ -199,11 +203,19 @@ async def execute_strategy_cycle(
             print(f"  [{exp_dec.tag}] {opp['ticker']}: {exp_dec.reason}")
             continue
 
-        slot_str = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M")
-        client_oid = f"daemon:{opp['side']}:{opp['ticker']}:{slot_str}"
+        # M-18: Key idempotency strictly off the claimed job_id slot (safe charset)
+        safe_slot = job_id.replace(":", "-")
+        safe_tkr = opp["ticker"].replace(".", "_")
+        client_oid = f"daemon-{opp['side']}-{safe_tkr}-{safe_slot}"
 
         if cfg.dry_run:
             status, order_id, err = "dry_run", None, None
+            # H-1: Advance dry-run accumulators so caps bind identically to live
+            total_staked += cost
+            ev_key = event_ticker_of(opp["ticker"])
+            expiry_cost[ev_key] = expiry_cost.get(ev_key, 0.0) + cost
+            if opp["side"] == "NO":
+                no_count_by_expiry[ev_key] = no_count_by_expiry.get(ev_key, 0) + 1
         else:
             try:
                 resp = await place_order_async(
@@ -217,6 +229,12 @@ async def execute_strategy_cycle(
                 )
                 if resp.get("duplicate"):
                     status, order_id, err = "duplicate", None, None
+                    # M-17: 409 duplicate means capital IS committed server-side — track it!
+                    total_staked += cost
+                    ev_key = event_ticker_of(opp["ticker"])
+                    expiry_cost[ev_key] = expiry_cost.get(ev_key, 0.0) + cost
+                    if opp["side"] == "NO":
+                        no_count_by_expiry[ev_key] = no_count_by_expiry.get(ev_key, 0) + 1
                 else:
                     order_id = resp.get("order", {}).get("order_id") or resp.get("order_id")
                     status, err = "placed", None

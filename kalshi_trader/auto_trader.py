@@ -17,6 +17,7 @@ Pipeline (runs on a systemd timer or via `kalshi-trader trade`):
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 import warnings
@@ -30,6 +31,7 @@ from .config import KALSHI_BASE, AppPaths, TradingConfig
 from .db import daily_loss, insert_run, insert_trade, open_db, update_run_summary
 from .device import pick_device
 from .features import build_classifier_row, compute_candle_features, extract_base_features
+from .fees import kalshi_taker_fee
 from .gates import (
     apply_bullish_trend_gate,
     apply_regime_scaling,
@@ -109,12 +111,13 @@ def run_classifier(
     print(f"[OK]   Classifier device: {device_used}  features={n_expected}")
 
     raw_df = fetch_live_candles()
-    candle_fetched_at = time.time()
     df = compute_candle_features(raw_df)
     if df.empty:
         raise RuntimeError("No valid candle rows after feature engineering")
 
     last = df.iloc[-1]
+    # Measure true candle age from the latest bar timestamp, not HTTP wall clock (M-1)
+    candle_ts_s = float(last["timestampms"]) / 1000.0 if "timestampms" in last.index else time.time()
     current_price = float(last["price"])
     mins = max(1.0, float(mins_to_settlement))
     rsi_now = float(last["rsi"])
@@ -145,17 +148,22 @@ def run_classifier(
         row = build_classifier_row(base_feats, current_price, strike, mins, ob_feats)
         clf_prob = float(clf.predict_proba(row)[0][1])  # P(price > strike)
 
-        yes_price = float(mk["yes_price"])
+        # C-1: evaluate BOTH sides at their real executable ask price (never 1 - yes_ask = NO bid!)
+        # C-2: deduct Kalshi taker fee so edge is strictly net of execution cost.
         if clf_prob > 0.5:
             side = "YES"
             model_prob = clf_prob
-            market_price = yes_price
+            market_price = float(mk["yes_price"])
         else:
             side = "NO"
             model_prob = 1.0 - clf_prob
-            market_price = 1.0 - yes_price
+            market_price = float(mk["no_price"])
 
-        edge = model_prob - market_price
+        if market_price <= 0.0 or market_price >= 1.0:
+            continue
+
+        fee_per_ct = kalshi_taker_fee(market_price, 1, config.taker_fee_rate)
+        edge = model_prob - (market_price + fee_per_ct)
         conviction = abs(clf_prob - 0.5)
 
         # Evaluate fast local gates first; only hit Kalshi OB REST API if local gates pass
@@ -203,7 +211,9 @@ def run_classifier(
             print(f"  [WARN] Orderbook gate error for {mk['ticker']}: {exc}")
 
         raw_stake_pct = kelly_criterion(
-            model_prob, market_price, fractional_kelly=config.fractional_kelly
+            model_prob,
+            min(market_price + fee_per_ct, 0.999),
+            fractional_kelly=config.fractional_kelly,
         )
         stake_pct, regime_extreme = apply_regime_scaling(raw_stake_pct, rsi_now, config)
 
@@ -211,6 +221,8 @@ def run_classifier(
             {
                 **mk,
                 "side": side,
+                "market_price": market_price,
+                "fee_per_contract": fee_per_ct,
                 "model_prob": round(model_prob, 4),
                 "edge": round(edge, 4),
                 "stake_pct": stake_pct,
@@ -227,7 +239,7 @@ def run_classifier(
 
     return {
         "current_price": current_price,
-        "candle_fetched_at": candle_fetched_at,
+        "candle_fetched_at": candle_ts_s,
         "model_prediction": current_price,
         "mae_current": 0.0,
         "mins_to_expiry": mins,
@@ -301,13 +313,20 @@ def run(cfg: TradingConfig | None = None, paths: AppPaths | None = None) -> int:
             )
             return 0
 
-        # Single /portfolio/positions fetch used for HWM, reconciliation, and expiry caps
+        # Single /portfolio/positions fetch — FAIL CLOSED on API error (H-3)
         pos_snap = fetch_positions_snapshot(signer)
+        if not pos_snap.ok:
+            print("[STOP] Positions API unavailable — failing closed to protect streak/reconciliation")
+            return 0
         open_cost = pos_snap.total_open_cost
         portfolio_value = live_balance + open_cost
 
+        # H-2: Isolate dry-run HWM/streak files so dry runs NEVER mutate production risk state
+        hwm_path = app_paths.hwm_dry_json if config.dry_run else app_paths.hwm_json
+        streak_path = app_paths.streak_dry_json if config.dry_run else app_paths.streak_json
+
         limits = compute_dynamic_limits(live_balance, config)
-        hwm, drawdown_pct = update_hwm(portfolio_value, hwm_path=app_paths.hwm_json)
+        hwm, drawdown_pct = update_hwm(portfolio_value, hwm_path=hwm_path)
         deployed_note = f"  +${open_cost:.2f} deployed" if open_cost > 0.01 else ""
         print(
             f"[OK]   Balance: ${live_balance:.2f}{deployed_note}  "
@@ -334,7 +353,7 @@ def run(cfg: TradingConfig | None = None, paths: AppPaths | None = None) -> int:
                 open_cost,
                 con,
                 cfg=config,
-                streak_path=app_paths.streak_json,
+                streak_path=streak_path,
             )
             for msg in streak_logs:
                 print(msg)
@@ -466,6 +485,11 @@ def run(cfg: TradingConfig | None = None, paths: AppPaths | None = None) -> int:
                     if opp["side"] == "YES"
                     else float(opp["no_price"])
                 )
+                # C-1 invariant: execution price must match the price evaluated by the gate
+                if "market_price" in opp:
+                    assert math.isclose(contract_price, float(opp["market_price"]), abs_tol=1e-6), (
+                        f"Execution price {contract_price} != gated price {opp['market_price']}"
+                    )
                 count, cost, price_cents, yes_capped = size_order_contracts(
                     bankroll=limits.bankroll,
                     stake_pct=float(opp["stake_pct"]),
@@ -474,6 +498,7 @@ def run(cfg: TradingConfig | None = None, paths: AppPaths | None = None) -> int:
                     max_stake=limits.max_stake,
                     remaining_run_budget=run_budget - total_staked,
                     max_yes_stake_dollars=config.max_yes_stake_dollars,
+                    fee_rate=config.taker_fee_rate,
                 )
                 if count <= 0:
                     continue
@@ -536,9 +561,12 @@ def run(cfg: TradingConfig | None = None, paths: AppPaths | None = None) -> int:
                     error=err,
                 )
 
-                if status == "placed":
+                # H-1: Advance budget & concentration accumulators in DRY_RUN too
+                # so dry runs faithfully simulate every live risk cap.
+                if status in ("placed", "dry_run"):
                     ev_key = event_ticker_of(opp["ticker"])
-                    trades_placed += 1
+                    if status == "placed":
+                        trades_placed += 1
                     total_staked += cost
                     expiry_cost[ev_key] = expiry_cost.get(ev_key, 0.0) + cost
                     if opp["side"] == "NO":

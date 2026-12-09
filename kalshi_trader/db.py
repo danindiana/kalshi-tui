@@ -45,13 +45,56 @@ CREATE TABLE IF NOT EXISTS trades (
     status          TEXT NOT NULL,
     error           TEXT
 );
+CREATE TABLE IF NOT EXISTS settlements_raw (
+    ticker        TEXT PRIMARY KEY,
+    market_result TEXT,
+    settled_time  TEXT,
+    revenue       INTEGER,
+    yes_count     INTEGER,
+    no_count      INTEGER
+);
+CREATE VIEW IF NOT EXISTS trade_outcomes AS
+SELECT
+    t.id,
+    t.run_id,
+    t.placed_at,
+    t.ticker,
+    t.strike,
+    t.side,
+    t.count,
+    t.price_cents,
+    t.cost_dollars,
+    t.model_prob,
+    t.market_price,
+    t.edge,
+    s.market_result,
+    CASE
+        WHEN s.market_result IS NULL THEN NULL
+        WHEN LOWER(t.side) = LOWER(s.market_result) THEN 1
+        ELSE 0
+    END AS won,
+    CASE
+        WHEN s.market_result IS NULL THEN NULL
+        WHEN LOWER(t.side) = LOWER(s.market_result)
+            THEN ROUND(t.count * 1.0 - t.cost_dollars, 4)
+        ELSE ROUND(-t.cost_dollars, 4)
+    END AS pnl,
+    CASE
+        WHEN t.cost_dollars < 1.5 THEN 'small'
+        WHEN t.cost_dollars <= 3.0 THEN 'mid'
+        ELSE 'large'
+    END AS stake_bucket
+FROM trades t
+LEFT JOIN settlements_raw s ON s.ticker = t.ticker
+WHERE t.status = 'placed';
 """
 
 
 def open_db(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or AppPaths.from_env().auto_trader_db
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(path))
+    con = sqlite3.connect(str(path), timeout=5.0)
+    con.execute("PRAGMA busy_timeout=5000")
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(_SCHEMA)
     con.commit()

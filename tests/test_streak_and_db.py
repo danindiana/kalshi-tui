@@ -205,10 +205,11 @@ class TestStreakAuthAndDb(unittest.TestCase):
             s_mock.get.return_value = s_resp
             resolved, payout = settle_pending_mock_trades(mcon, s_mock)
             self.assertEqual(resolved, 1)
-            self.assertAlmostEqual(payout, 5.0)
+            # C-2: 5ct @ 40c incurs $0.09 Kalshi taker fee -> payout $4.91, net PnL +$2.91
+            self.assertAlmostEqual(payout, 4.91)
             row = mcon.execute("SELECT status, pnl FROM mock_trades WHERE ticker='T-WIN'").fetchone()
             self.assertEqual(row[0], "win")
-            self.assertAlmostEqual(row[1], 3.0)
+            self.assertAlmostEqual(row[1], 2.91)
             mcon.close()
 
 

@@ -32,9 +32,9 @@ def _env_int(key: str, default: int) -> int:
 
 def _env_bool(key: str, default: bool) -> bool:
     raw = os.environ.get(key)
-    if raw is None:
+    if raw is None or raw.strip() == "":
         return default
-    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,10 @@ class AppPaths:
         return self.data_dir / "mock_trader.db"
 
     @property
+    def paper_trader_db(self) -> Path:
+        return self.data_dir / "paper_trader.db"
+
+    @property
     def daemon_db(self) -> Path:
         return self.data_dir / "daemon_trader.db"
 
@@ -87,8 +91,16 @@ class AppPaths:
         return self.data_dir / "hwm.json"
 
     @property
+    def hwm_dry_json(self) -> Path:
+        return self.data_dir / "hwm.dry.json"
+
+    @property
     def streak_json(self) -> Path:
         return self.data_dir / "streak.json"
+
+    @property
+    def streak_dry_json(self) -> Path:
+        return self.data_dir / "streak.dry.json"
 
     @property
     def classifier_model(self) -> Path:
@@ -148,6 +160,9 @@ class MakerConfig:
     max_adverse_spot_move_usd: float = 150.0  # cancel resting bid if BTC moves $150 against us
     max_open_maker_orders: int = 4            # max concurrent resting orders
     stake_per_order_dollars: float = 3.00     # dollar budget per resting order
+    min_balance: float = 5.00                 # halt maker if cash < floor (H-5)
+    max_inventory_per_ticker: int = 10        # max filled contracts per ticker (H-10)
+    max_total_inventory_dollars: float = 25.0 # max aggregate filled maker exposure (H-10)
     spike_ret_5m_threshold: float = 0.004     # 0.4% 5m move triggers spike-fade caution/bonus
 
     @classmethod
@@ -167,6 +182,9 @@ class MakerConfig:
             max_adverse_spot_move_usd=_env_float("MAKER_MAX_ADVERSE_SPOT_USD", 150.0),
             max_open_maker_orders=_env_int("MAKER_MAX_OPEN_ORDERS", 4),
             stake_per_order_dollars=_env_float("MAKER_STAKE_DOLLARS", 3.00),
+            min_balance=_env_float("MIN_BALANCE", 5.00),
+            max_inventory_per_ticker=_env_int("MAKER_MAX_INVENTORY_PER_TICKER", 10),
+            max_total_inventory_dollars=_env_float("MAKER_MAX_INVENTORY_DOLLARS", 25.0),
             spike_ret_5m_threshold=_env_float("MAKER_SPIKE_RET_5M", 0.004),
         )
 
@@ -175,10 +193,11 @@ class MakerConfig:
 class TradingConfig:
     """Unified risk, sizing, and safety-gate configuration contract."""
 
-    # Execution mode
-    dry_run: bool = False
+    # Execution mode — SAFE BY DEFAULT (H-13: explicit DRY_RUN=0 required for live)
+    dry_run: bool = True
     allow_cpu_fallback: bool = False
     min_gpu_free_mib: int = 1500
+    taker_fee_rate: float = 0.07
 
     # Bankroll & ratchet sizing
     bankroll_fallback: float = 2000.0
@@ -232,9 +251,10 @@ class TradingConfig:
         raw_yes_edge = os.environ.get("YES_MIN_EDGE")
         yes_min_edge = float(raw_yes_edge) if raw_yes_edge is not None else None
         return cls(
-            dry_run=_env_bool("DRY_RUN", False),
+            dry_run=_env_bool("DRY_RUN", True),
             allow_cpu_fallback=_env_bool("KALSHI_ALLOW_CPU_FALLBACK", False),
             min_gpu_free_mib=_env_int("KALSHI_MIN_GPU_FREE_MIB", 1500),
+            taker_fee_rate=_env_float("TAKER_FEE_RATE", 0.07),
             bankroll_fallback=_env_float("BANKROLL", 2000.0),
             max_bankroll=_env_float("MAX_BANKROLL", 500.0),
             daily_loss_pct=_env_float("DAILY_LOSS_PCT", 0.50),

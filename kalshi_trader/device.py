@@ -36,18 +36,19 @@ def pick_device(min_free_mib: int = 1500) -> str:
     if not frees or max(frees) < min_free_mib:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         return "cpu"
+    # Pin to the GPU with the most free VRAM so multi-GPU hosts don't OOM on GPU 0 (M-4)
+    best_idx = max(range(len(frees)), key=lambda i: frees[i])
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(best_idx)
     return "cuda"
 
 
 def evict_ollama(
     graceful_s: float = 15.0,
-    force: bool = False,
     ollama_host: str | None = None,
 ) -> bool:
     """
-    Ask a local Ollama server (if running) to unload resident models so VRAM
-    is freed for inference/training. Returns True if eviction succeeded or no
-    models were loaded.
+    Politely ask a local Ollama server (if running) to unload resident models
+    via its HTTP API so VRAM is freed. Never kills the shared Ollama daemon (M-5).
     """
     host = (ollama_host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
     try:
@@ -82,10 +83,4 @@ def evict_ollama(
         except Exception:
             return True
         time.sleep(1.0)
-
-    if force:
-        try:
-            subprocess.run(["pkill", "-TERM", "ollama"], check=False, timeout=3)
-        except Exception:
-            pass
     return False

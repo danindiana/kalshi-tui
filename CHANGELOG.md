@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.4.0 — Adversarial Code Audit Remediation
+
+Remediated all **4 Critical (`C-1`–`C-4`)**, all **14 High (`H-1`–`H-14`)**, and **17 key Medium** findings documented in [`postmortems/05_ADVERSARIAL_CODE_AUDIT.md`](postmortems/05_ADVERSARIAL_CODE_AUDIT.md), adding 20 dedicated regression tests (`tests/test_audit_remediations.py`, bringing totals to 74 Python + 5 Rust passing tests with 0 compiler warnings):
+
+### Critical Fixes (`C-1`–`C-4`)
+- **Real NO-Ask Pricing (`C-1`)**: `auto_trader.py`, `predict_json.py`, and `tools/edge_diagnostics.py` now evaluate NO edge strictly against real executable `no_ask_dollars` (`no_price`) instead of `1.0 - yes_ask` (the NO bid), eliminating phantom wide-spread edge.
+- **Centralized Kalshi Fee Schedule (`C-2`)**: Added `kalshi_trader/fees.py` (`kalshi_taker_fee`, `kalshi_maker_fee`, `normalize_kalshi_price`) and deducted Kalshi's parabolic taker fee across `auto_trader.py`, `risk.py`, `simulation.py`, `paper_trader.py`, `mock_trader.py`, `daemon/db.py`, `predict_json.py`, and `tools/edge_diagnostics.py`.
+- **Single Production Gate Path in Residual Backtester (`C-3`)**: `training/train_residual.py` (`backtest_real_prices`) now invokes production `gates.evaluate_strike_gates()` directly so `no_proximity_buffer`, `max_prob_ratio`, and MACD gates cannot diverge from live execution.
+- **Hard-Cap Sizing Invariant (`C-4`)**: `risk.size_order_contracts()` enforces `min(raw_stake, max_stake, remaining_run_budget, yes_cap)` including fees and returns `(0, 0.0, 0, yes_capped)` when unaffordable instead of overriding caps via `max(stake, min_stake)` or `max(1, ...)`.
+
+### High-Severity Fixes (`H-1`–`H-14`)
+- **DRY_RUN Budget & State Isolation (`H-1`, `H-2`)**: `auto_trader.py` and `daemon/strategy.py` now advance run/expiry/NO-count budgets during `DRY_RUN`, and route dry-run HWM/streak files to `hwm.dry.json` / `streak.dry.json` so dry runs never corrupt live drawdown or streak breakers.
+- **Fail-Closed Positions Snapshot (`H-3`)**: `fetch_positions_snapshot()` returns tri-state `PositionsSnapshot(..., ok=False)` on API errors; `auto_trader.py`, `daemon/strategy.py`, and `maker_runner.py` fail closed instead of bypassing reconciliation or fabricating losses.
+- **Maker Order Ownership, Balance Floor, Fill Reconciliation & Inventory Caps (`H-4`, `H-5`, `H-9`, `H-10`)**: `maker_runner.py` prefixes orders with `maker-` and never cancels foreign orders, fails closed on missing/low live balance or positions, reconciles `/portfolio/fills` into `maker_orders.filled_count`, and enforces `max_inventory_per_ticker` and `max_total_inventory_dollars`.
+- **Daemon Atomicity, Watchdog, Restart Recovery & Fill-Aware Settlement (`H-6`, `H-7`, `H-8`, `H-9`)**: Atomic `UPDATE ... RETURNING id` job claiming in `daemon/scheduler.py`; `watchdog_loop` checks sibling task liveness and halts pings on crash; startup rehydrates unsettled placed orders from DB; settlement polls `/portfolio/fills` and computes PnL strictly on `filled_count` (0-fill orders settle as `unfilled` with `$0.00` PnL).
+- **Sort-Order-Independent Orderbook Best Bid (`H-11`)**: `kalshi_orderbook.py` uses `max(price)` across bid levels instead of indexing `[0][0]`.
+- **Fresh DB Schema Parity for Rust TUI (`H-12`)**: `kalshi_trader/db.py` creates `settlements_raw` and the `trade_outcomes` VIEW on fresh installs.
+- **Safe-by-Default `DRY_RUN=True` & Mandatory `EnvironmentFile=` (`H-13`)**: `TradingConfig` defaults `dry_run=True` (including when `DRY_RUN=""`), and live systemd service units drop the optional `-` prefix on `EnvironmentFile=`.
+- **Unit-Safe Cent Normalization (`H-14`)**: `normalize_kalshi_price()` maps cent value `1` → `0.01` (never `$1.00`) across `kalshi_client.py`, `market_collector.py`, `bracket_scanner.py`, and `paper_trader.py`.
+
+### Key Medium Fixes
+- **Data Hygiene & Collector Hardening (`M-6`, `M-7`, `M-8`, `M-9`)**: Per-ticker settlement retry/backoff (`settlement_attempts` in `market_collector.py`, `settle_attempts` -> `'void'` in `mock_trader.py`); `series_ticker` column isolating non-BTC series from BTC spot/indicators; one-sided quotes leave `yes_mid=NULL`; residual trainer filters by `series_ticker`, drops `yes_mid IS NULL`, and preserves `NaN` spreads instead of zero-imputing.
+- **Execution & Strategy Hardening (`M-1`, `M-3`, `M-4`, `M-5`, `M-10`, `M-11`, `M-12`, `M-14`, `M-15`, `M-17`, `M-18`, `M-20`, `M-21`)**: Candle staleness measured from latest bar timestamp; clamped ensemble horizon routing; multi-GPU VRAM pinning & removal of `pkill ollama`; maker jump-bid guard; numeric interval contiguity check in `bracket_scanner.is_collectively_exhaustive()` & skew None-ask precedence fix; isolated `paper_trader.db` + exit-bid MTM holding last known price on error; daemon 409 budget tracking & slot-keyed `client_order_id`; atomic JSON writes for `hwm.json`/`streak.json`; `busy_timeout=5000` across all Python and Rust SQLite connections.
+
 ## 2.3.0 — Cross-Bracket & Monotonicity Mispricing Scanner
 
 - **Cross-Bracket & Monotonicity Scanner (`kalshi_trader/bracket_scanner.py`)**: Model-free scanner querying Kalshi's public `/events?status=open&with_nested_markets=true` (no auth required) to detect:

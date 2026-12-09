@@ -20,20 +20,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .config import MakerConfig
-
-
-def kalshi_maker_fee(
-    price: float, contracts: int = 1, fee_rate: float = 0.0175
-) -> float:
-    """
-    Kalshi parabolic maker fee:
-      ceil_to_cent(fee_rate * contracts * p * (1 - p))
-    Returns fee in dollars (0.0 when fee_rate == 0.0).
-    """
-    if price <= 0.0 or price >= 1.0 or contracts <= 0 or fee_rate <= 0.0:
-        return 0.0
-    raw_cents = fee_rate * contracts * price * (1.0 - price) * 100.0
-    return math.ceil(raw_cents - 1e-12) / 100.0
+from .fees import kalshi_maker_fee
 
 
 def is_round_strike(strike: float, step: float = 500.0) -> bool:
@@ -82,7 +69,11 @@ def _pick_passive_bid_cents(
     if best_ask_cents <= 1:
         return None
     max_passive = best_ask_cents - 1
-    target = min(max(best_bid_cents + cfg.improve_bid_cents, cfg.min_bid_cents), max_passive)
+    # M-10: Never jump far above the current best bid just to meet min_bid_cents.
+    raw_target = best_bid_cents + cfg.improve_bid_cents
+    if raw_target < cfg.min_bid_cents:
+        return None
+    target = min(raw_target, max_passive)
 
     # Cap at reservation price that preserves positive edge after maker fee
     est_fee = kalshi_maker_fee(target / 100.0, 1, cfg.maker_fee_rate)

@@ -26,7 +26,8 @@ from .features import (
     compute_candle_features,
     extract_base_features,
 )
-from .kalshi_client import analyze_sentiment
+from .fees import kalshi_taker_fee
+from .kalshi_client import get_crypto_markets, parse_next_settlement
 from .l2_orderbook import ob_features_at
 from .model_loader import detect_expected_features, load_classifier
 from .risk import kelly_criterion
@@ -64,47 +65,58 @@ def get_prediction_payload(
             raise RuntimeError("OB features unavailable (orderbook.db stale/missing)")
 
     base_feats = extract_base_features(last)
-    sent = analyze_sentiment("KXBTCD")
+    # M-15: Filter strictly to the single nearest settlement window (matches auto_trader)
+    raw_markets = get_crypto_markets("KXBTCD")
+    _, window_mins, window_markets = parse_next_settlement(
+        raw_markets,
+        cutoff_minutes=config.cutoff_minutes,
+        max_window_minutes=config.max_settlement_window_minutes,
+    )
+    if window_markets:
+        mins = max(1.0, float(window_mins))
+
     opps: list[dict[str, Any]] = []
+    for m in window_markets:
+        strike = float(m["strike"])
+        if not (current_price * 0.985 <= strike <= current_price * 1.015):
+            continue
+        yes_price = float(m["yes_price"])
+        no_price = float(m["no_price"])
 
-    if sent is not None and not sent.empty:
-        nearby = sent[
-            (sent["strike"] >= current_price * 0.985)
-            & (sent["strike"] <= current_price * 1.015)
-        ]
-        for _, m in nearby.iterrows():
-            strike = float(m["strike"])
-            yes_price = float(m["yes_price"])
-            if yes_price <= 0.0 or yes_price >= 1.0:
-                continue
+        row = build_classifier_row(base_feats, current_price, strike, mins, ob_feats)
+        clf_prob = float(clf.predict_proba(row)[0][1])
 
-            row = build_classifier_row(base_feats, current_price, strike, mins, ob_feats)
-            clf_prob = float(clf.predict_proba(row)[0][1])
+        # C-1 & C-2: real executable ask for both YES and NO, net of Kalshi taker fee
+        if clf_prob > 0.5:
+            side = "YES"
+            model_prob = clf_prob
+            market_price = yes_price
+        else:
+            side = "NO"
+            model_prob = 1.0 - clf_prob
+            market_price = no_price
 
-            if clf_prob > 0.5:
-                side = "YES"
-                model_prob = clf_prob
-                market_price = yes_price
-            else:
-                side = "NO"
-                model_prob = 1.0 - clf_prob
-                market_price = 1.0 - yes_price
+        if market_price <= 0.0 or market_price >= 1.0:
+            continue
 
-            edge = model_prob - market_price
-            if edge >= config.min_edge:
-                stake_pct = kelly_criterion(
-                    model_prob, market_price, fractional_kelly=config.fractional_kelly
-                )
-                opps.append(
-                    {
-                        "strike": strike,
-                        "market_yes": yes_price,
-                        "model_prob": round(model_prob, 4),
-                        "edge": round(edge, 4),
-                        "stake_pct": round(stake_pct, 4),
-                        "side": side,
-                    }
-                )
+        fee = kalshi_taker_fee(market_price, 1, config.taker_fee_rate)
+        edge = model_prob - (market_price + fee)
+        if edge >= config.min_edge and (config.max_edge <= 0 or edge <= config.max_edge):
+            stake_pct = kelly_criterion(
+                model_prob,
+                min(market_price + fee, 0.999),
+                fractional_kelly=config.fractional_kelly,
+            )
+            opps.append(
+                {
+                    "strike": strike,
+                    "market_yes": yes_price,
+                    "model_prob": round(model_prob, 4),
+                    "edge": round(edge, 4),
+                    "stake_pct": round(stake_pct, 4),
+                    "side": side,
+                }
+            )
 
     opps.sort(key=lambda x: x["edge"], reverse=True)
 

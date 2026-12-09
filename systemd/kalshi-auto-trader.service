@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=%h/kalshi-tui
-EnvironmentFile=-%h/.config/kalshi-tui/trader.env
+EnvironmentFile=%h/.config/kalshi-tui/trader.env
 ExecStart=%h/kalshi-tui/.venv/bin/python -m kalshi_trader.cli trade
 StandardOutput=append:%h/.local/share/kalshi-tui/auto_trader.log
 StandardError=append:%h/.local/share/kalshi-tui/auto_trader.log

@@ -36,6 +36,7 @@ import requests
 from .candles import fetch_live_candles
 from .config import KALSHI_BASE, AppPaths
 from .features import compute_candle_features
+from .fees import normalize_kalshi_price
 from .kalshi_client import event_ticker_of
 from .l2_orderbook import ob_features_at
 
@@ -46,17 +47,19 @@ MAX_HORIZON_MINS = 120.0
 
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
 
 CREATE TABLE IF NOT EXISTS market_snapshots (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     captured_at_ms     INTEGER NOT NULL,
+    series_ticker      TEXT NOT NULL DEFAULT 'KXBTCD',
     ticker             TEXT NOT NULL,
     event_ticker       TEXT NOT NULL,
     close_time_ms      INTEGER NOT NULL,
     mins_to_expiry     REAL NOT NULL,
     strike             REAL NOT NULL,
-    spot_price         REAL NOT NULL,
-    strike_dist_pct    REAL NOT NULL,
+    spot_price         REAL,
+    strike_dist_pct    REAL,
     yes_bid            REAL,
     yes_ask            REAL,
     no_bid             REAL,
@@ -91,35 +94,41 @@ CREATE TABLE IF NOT EXISTS market_settlements (
     result        TEXT NOT NULL,
     settled_at    TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS settlement_attempts (
+    ticker          TEXT PRIMARY KEY,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_ms INTEGER NOT NULL
+);
 """
+
+
+def _ensure_snapshot_columns(con: sqlite3.Connection) -> None:
+    cols = {r[1] for r in con.execute("PRAGMA table_info(market_snapshots)").fetchall()}
+    if "series_ticker" not in cols:
+        con.execute(
+            "ALTER TABLE market_snapshots ADD COLUMN series_ticker TEXT NOT NULL DEFAULT 'KXBTCD'"
+        )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ms_series ON market_snapshots(series_ticker)"
+    )
 
 
 def init_db(path: Path | None = None) -> sqlite3.Connection:
     db_path = path or AppPaths.from_env().kalshi_markets_db
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=5.0)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=5000")
     con.executescript(_SCHEMA)
+    _ensure_snapshot_columns(con)
     con.commit()
     return con
 
 
 def _norm_price(mkt: dict[str, Any], dollar_key: str, cent_key: str) -> Optional[float]:
-    """Read a Kalshi price field in dollars [0, 1], falling back to cent fields."""
-    if mkt.get(dollar_key) is not None:
-        try:
-            val = float(mkt[dollar_key])
-            return val if 0.0 <= val <= 1.0 else None
-        except (ValueError, TypeError):
-            pass
-    if mkt.get(cent_key) is not None:
-        try:
-            raw = float(mkt[cent_key])
-            val = raw / 100.0 if raw > 1.0 else raw
-            return val if 0.0 <= val <= 1.0 else None
-        except (ValueError, TypeError):
-            pass
-    return None
+    """Read a Kalshi price field in dollars [0, 1] using unit-safe cent normalization (H-14)."""
+    return normalize_kalshi_price(mkt, dollar_key, cent_key)
 
 
 def compute_spot_context(candle_df: pd.DataFrame) -> dict[str, float]:
@@ -166,18 +175,22 @@ def build_snapshot_rows(
     spot_ctx: dict[str, float],
     *,
     captured_at_ms: int,
+    series_ticker: str = DEFAULT_SERIES,
     ob_feats: Optional[np.ndarray] = None,
     max_strike_dist_pct: float = MAX_STRIKE_DIST_PCT,
     max_horizon_mins: float = MAX_HORIZON_MINS,
 ) -> list[dict[str, Any]]:
     """Convert raw Kalshi market dicts + spot context into DB snapshot rows."""
+    series_up = series_ticker.strip().upper() or DEFAULT_SERIES
+    is_btc_series = series_up == DEFAULT_SERIES
+
     spot = spot_ctx["spot_price"]
-    if spot <= 0:
+    if is_btc_series and spot <= 0:
         return []
 
-    ob_spread = float(ob_feats[0]) if ob_feats is not None else None
-    ob_imb = float(ob_feats[1]) if ob_feats is not None else None
-    ob_dlog = float(ob_feats[2]) if ob_feats is not None else None
+    ob_spread = float(ob_feats[0]) if (is_btc_series and ob_feats is not None) else None
+    ob_imb = float(ob_feats[1]) if (is_btc_series and ob_feats is not None) else None
+    ob_dlog = float(ob_feats[2]) if (is_btc_series and ob_feats is not None) else None
 
     rows: list[dict[str, Any]] = []
     for m in raw_markets:
@@ -198,9 +211,15 @@ def build_snapshot_rows(
         if mins_to_expiry <= 0.5 or mins_to_expiry > max_horizon_mins:
             continue
 
-        dist_pct = (strike - spot) / spot
-        if abs(dist_pct) > max_strike_dist_pct:
-            continue
+        if is_btc_series:
+            dist_pct: Optional[float] = round((strike - spot) / spot, 6)
+            if abs(dist_pct) > max_strike_dist_pct:
+                continue
+            row_spot: Optional[float] = spot
+        else:
+            # M-7: Never write BTC spot/distance/indicators onto non-BTC series
+            row_spot = None
+            dist_pct = None
 
         yes_bid = _norm_price(m, "yes_bid_dollars", "yes_bid")
         yes_ask = _norm_price(m, "yes_ask_dollars", "yes_ask")
@@ -213,46 +232,50 @@ def build_snapshot_rows(
         if no_ask is None and yes_bid is not None:
             no_ask = round(1.0 - yes_bid, 4)
 
+        # M-8: Only compute yes_mid when BOTH sides of the book are quoted.
+        # One-sided books (missing yes_bid) leave yes_mid=None so residual training
+        # and Brier scoring never use ask-as-mid.
         if yes_bid is not None and yes_ask is not None and yes_ask >= yes_bid:
-            yes_mid = 0.5 * (yes_bid + yes_ask)
-            spread = yes_ask - yes_bid
+            yes_mid: Optional[float] = round(0.5 * (yes_bid + yes_ask), 4)
+            spread: Optional[float] = round(yes_ask - yes_bid, 4)
+            if yes_mid <= 0.0 or yes_mid >= 1.0:
+                continue
         elif yes_ask is not None:
-            yes_mid = yes_ask
+            yes_mid = None
             spread = None
+            if yes_ask <= 0.0 or yes_ask >= 1.0:
+                continue
         else:
-            continue
-
-        # Skip degenerate empty/placeholder books
-        if yes_mid <= 0.0 or yes_mid >= 1.0:
             continue
 
         rows.append(
             {
                 "captured_at_ms": captured_at_ms,
+                "series_ticker": series_up,
                 "ticker": ticker,
                 "event_ticker": event_ticker_of(ticker),
                 "close_time_ms": close_ms,
                 "mins_to_expiry": round(mins_to_expiry, 3),
                 "strike": strike,
-                "spot_price": spot,
-                "strike_dist_pct": round(dist_pct, 6),
+                "spot_price": row_spot,
+                "strike_dist_pct": dist_pct,
                 "yes_bid": yes_bid,
                 "yes_ask": yes_ask,
                 "no_bid": no_bid,
                 "no_ask": no_ask,
-                "yes_mid": round(yes_mid, 4),
-                "spread": round(spread, 4) if spread is not None else None,
+                "yes_mid": yes_mid,
+                "spread": spread,
                 "volume": float(m.get("volume", 0) or 0),
                 "volume_24h": float(m.get("volume_24h_fp", m.get("volume_24h", 0)) or 0),
                 "open_interest": float(m.get("open_interest_fp", m.get("open_interest", 0)) or 0),
-                "rv_5m": spot_ctx["rv_5m"],
-                "rv_15m": spot_ctx["rv_15m"],
-                "rv_60m": spot_ctx["rv_60m"],
-                "ret_5m": spot_ctx["ret_5m"],
-                "ret_15m": spot_ctx["ret_15m"],
-                "ret_60m": spot_ctx["ret_60m"],
-                "rsi_14": spot_ctx["rsi_14"],
-                "macd_hist": spot_ctx["macd_hist"],
+                "rv_5m": spot_ctx["rv_5m"] if is_btc_series else None,
+                "rv_15m": spot_ctx["rv_15m"] if is_btc_series else None,
+                "rv_60m": spot_ctx["rv_60m"] if is_btc_series else None,
+                "ret_5m": spot_ctx["ret_5m"] if is_btc_series else None,
+                "ret_15m": spot_ctx["ret_15m"] if is_btc_series else None,
+                "ret_60m": spot_ctx["ret_60m"] if is_btc_series else None,
+                "rsi_14": spot_ctx["rsi_14"] if is_btc_series else None,
+                "macd_hist": spot_ctx["macd_hist"] if is_btc_series else None,
                 "ob_spread_bps": ob_spread,
                 "ob_bid_imbalance": ob_imb,
                 "ob_depth_ratio_log": ob_dlog,
@@ -264,26 +287,30 @@ def build_snapshot_rows(
 def insert_snapshots(con: sqlite3.Connection, rows: list[dict[str, Any]]) -> int:
     if not rows:
         return 0
+    prepared = [
+        {"series_ticker": DEFAULT_SERIES, **r} if "series_ticker" not in r else r
+        for r in rows
+    ]
     con.executemany(
         """
         INSERT INTO market_snapshots (
-            captured_at_ms, ticker, event_ticker, close_time_ms, mins_to_expiry,
+            captured_at_ms, series_ticker, ticker, event_ticker, close_time_ms, mins_to_expiry,
             strike, spot_price, strike_dist_pct, yes_bid, yes_ask, no_bid, no_ask,
             yes_mid, spread, volume, volume_24h, open_interest,
             rv_5m, rv_15m, rv_60m, ret_5m, ret_15m, ret_60m, rsi_14, macd_hist,
             ob_spread_bps, ob_bid_imbalance, ob_depth_ratio_log
         ) VALUES (
-            :captured_at_ms, :ticker, :event_ticker, :close_time_ms, :mins_to_expiry,
+            :captured_at_ms, :series_ticker, :ticker, :event_ticker, :close_time_ms, :mins_to_expiry,
             :strike, :spot_price, :strike_dist_pct, :yes_bid, :yes_ask, :no_bid, :no_ask,
             :yes_mid, :spread, :volume, :volume_24h, :open_interest,
             :rv_5m, :rv_15m, :rv_60m, :ret_5m, :ret_15m, :ret_60m, :rsi_14, :macd_hist,
             :ob_spread_bps, :ob_bid_imbalance, :ob_depth_ratio_log
         )
         """,
-        rows,
+        prepared,
     )
     con.commit()
-    return len(rows)
+    return len(prepared)
 
 
 def _http_get_json(url: str, signer=None, timeout: float = 15.0) -> dict[str, Any]:
@@ -302,25 +329,38 @@ def backfill_settlements(
     now_ms: int | None = None,
     grace_ms: int = 120_000,
     max_per_pass: int = 40,
+    max_attempts: int = 12,
+    retry_backoff_ms: int = 300_000,
 ) -> int:
     """
     Query Kalshi /markets/{ticker} for expired tickers in market_snapshots that
     do not yet have a row in market_settlements, and persist their true result.
+
+    Tracks per-ticker retry counts and backoff in `settlement_attempts` (M-6) so
+    voided/stuck tickers never head-of-line block newer expiries.
     """
-    cutoff = (now_ms if now_ms is not None else int(time.time() * 1000)) - grace_ms
+    cur_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    cutoff = cur_ms - grace_ms
+    backoff_cutoff = cur_ms - retry_backoff_ms
     pending = con.execute(
         """
-        SELECT DISTINCT s.ticker, s.event_ticker, s.strike, s.close_time_ms
+        SELECT DISTINCT s.ticker, s.event_ticker, s.strike, s.close_time_ms,
+               COALESCE(sa.attempts, 0) AS attempts
         FROM market_snapshots s
         LEFT JOIN market_settlements st ON st.ticker = s.ticker
-        WHERE st.ticker IS NULL AND s.close_time_ms <= ?
-        ORDER BY s.close_time_ms ASC
+        LEFT JOIN settlement_attempts sa ON sa.ticker = s.ticker
+        WHERE st.ticker IS NULL
+          AND s.close_time_ms <= ?
+          AND COALESCE(sa.attempts, 0) < ?
+          AND (sa.last_attempt_ms IS NULL OR sa.last_attempt_ms <= ?)
+        ORDER BY COALESCE(sa.attempts, 0) ASC, s.close_time_ms ASC
         LIMIT ?
         """,
-        (cutoff, max_per_pass),
+        (cutoff, max_attempts, backoff_cutoff, max_per_pass),
     ).fetchall()
 
     resolved = 0
+    touched = False
     now_iso = datetime.now(timezone.utc).isoformat()
     for row in pending:
         ticker = row["ticker"]
@@ -329,6 +369,17 @@ def backfill_settlements(
             mkt = payload.get("market", {})
             result = str(mkt.get("result", "")).strip().lower()
             if result not in ("yes", "no"):
+                con.execute(
+                    """
+                    INSERT INTO settlement_attempts (ticker, attempts, last_attempt_ms)
+                    VALUES (?, 1, ?)
+                    ON CONFLICT(ticker) DO UPDATE SET
+                        attempts = attempts + 1,
+                        last_attempt_ms = excluded.last_attempt_ms
+                    """,
+                    (ticker, cur_ms),
+                )
+                touched = True
                 continue
             con.execute(
                 """
@@ -345,11 +396,24 @@ def backfill_settlements(
                     now_iso,
                 ),
             )
+            con.execute("DELETE FROM settlement_attempts WHERE ticker = ?", (ticker,))
             resolved += 1
+            touched = True
         except Exception as exc:
+            con.execute(
+                """
+                INSERT INTO settlement_attempts (ticker, attempts, last_attempt_ms)
+                VALUES (?, 1, ?)
+                ON CONFLICT(ticker) DO UPDATE SET
+                    attempts = attempts + 1,
+                    last_attempt_ms = excluded.last_attempt_ms
+                """,
+                (ticker, cur_ms),
+            )
+            touched = True
             print(f"[market-collector] settlement lookup failed for {ticker}: {exc}", file=sys.stderr)
 
-    if resolved:
+    if touched:
         con.commit()
     return resolved
 
@@ -386,6 +450,7 @@ def capture_once(
             raw_markets,
             spot_ctx,
             captured_at_ms=now_ms,
+            series_ticker=series,
             ob_feats=ob_feats,
             max_strike_dist_pct=dist_limit,
             max_horizon_mins=horizon_limit,

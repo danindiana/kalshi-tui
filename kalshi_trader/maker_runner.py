@@ -30,7 +30,13 @@ from .candles import fetch_live_candles
 from .config import KALSHI_BASE, AppPaths, MakerConfig
 from .device import pick_device
 from .features import build_classifier_row, compute_candle_features, extract_base_features
-from .kalshi_client import cancel_order, get_live_balance, get_resting_orders
+from .kalshi_client import (
+    cancel_order,
+    fetch_positions_snapshot,
+    get_fills,
+    get_live_balance,
+    get_resting_orders,
+)
 from .l2_orderbook import ob_features_at
 from .maker_strategy import (
     MakerQuote,
@@ -40,8 +46,11 @@ from .maker_strategy import (
 from .market_collector import build_snapshot_rows, compute_spot_context
 from .model_loader import ResidualXGB, detect_expected_features, load_classifier
 
+MAKER_CLIENT_ORDER_PREFIX = "maker-"
+
 _MAKER_SCHEMA = """
 PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
 
 CREATE TABLE IF NOT EXISTS maker_runs (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,20 +82,87 @@ CREATE TABLE IF NOT EXISTS maker_orders (
     is_round_number   INTEGER DEFAULT 0,
     placed_spot       REAL,
     order_id          TEXT,
+    client_order_id   TEXT,
+    filled_count      INTEGER DEFAULT 0,
     status            TEXT NOT NULL,
     cancel_reason     TEXT
 );
 """
 
 
+def _ensure_maker_columns(con: sqlite3.Connection) -> None:
+    cols = {r[1] for r in con.execute("PRAGMA table_info(maker_orders)").fetchall()}
+    if "client_order_id" not in cols:
+        con.execute("ALTER TABLE maker_orders ADD COLUMN client_order_id TEXT")
+    if "filled_count" not in cols:
+        con.execute("ALTER TABLE maker_orders ADD COLUMN filled_count INTEGER DEFAULT 0")
+
+
 def open_maker_db(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or AppPaths.from_env().maker_trader_db
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(path))
+    con = sqlite3.connect(str(path), timeout=5.0)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=5000")
     con.executescript(_MAKER_SCHEMA)
+    _ensure_maker_columns(con)
     con.commit()
     return con
+
+
+def is_maker_owned_order(order: dict[str, Any], known_order_ids: set[str]) -> bool:
+    """
+    Return True ONLY if `order` belongs to maker_runner (H-4).
+    Prevents maker_runner from canceling foreign orders placed by auto_trader,
+    the asyncio daemon, or manual trading sessions.
+    """
+    coid = str(order.get("client_order_id") or "")
+    if coid.startswith(MAKER_CLIENT_ORDER_PREFIX):
+        return True
+    oid = str(order.get("order_id") or "")
+    return bool(oid and oid in known_order_ids)
+
+
+def reconcile_maker_fills(
+    con: sqlite3.Connection,
+    fills: list[dict[str, Any]],
+    resting_order_ids: set[str],
+) -> dict[str, int]:
+    """
+    Reconcile executed fills from /portfolio/fills into maker_orders (H-9).
+    Returns {order_id: total_filled_contracts} for orders touched.
+    """
+    filled_by_oid: dict[str, int] = {}
+    for f in fills:
+        oid = str(f.get("order_id") or "")
+        if not oid:
+            continue
+        cnt = int(f.get("count", 0) or 0)
+        if cnt > 0:
+            filled_by_oid[oid] = filled_by_oid.get(oid, 0) + cnt
+
+    for oid, cnt in filled_by_oid.items():
+        con.execute(
+            "UPDATE maker_orders SET filled_count=? WHERE order_id=?",
+            (cnt, oid),
+        )
+
+    # Mark previously resting maker orders that are no longer resting on Kalshi
+    rows = con.execute(
+        "SELECT id, order_id, filled_count FROM maker_orders "
+        "WHERE status='resting' AND order_id IS NOT NULL"
+    ).fetchall()
+    for r in rows:
+        oid = str(r["order_id"])
+        if oid not in resting_order_ids:
+            fc = filled_by_oid.get(oid, int(r["filled_count"] or 0))
+            new_status = "filled" if fc > 0 else "closed"
+            con.execute(
+                "UPDATE maker_orders SET status=?, filled_count=? WHERE id=?",
+                (new_status, fc, r["id"]),
+            )
+    con.commit()
+    return filled_by_oid
 
 
 def place_post_only_order(
@@ -98,9 +174,10 @@ def place_post_only_order(
     client_order_id: str | None = None,
 ) -> dict[str, Any]:
     """Place a strictly passive post-only limit buy order on Kalshi."""
+    coid = client_order_id or f"{MAKER_CLIENT_ORDER_PREFIX}{ticker}-{uuid.uuid4().hex[:12]}"
     body: dict[str, Any] = {
         "ticker": ticker,
-        "client_order_id": client_order_id or str(uuid.uuid4()),
+        "client_order_id": coid,
         "type": "limit",
         "action": "buy",
         "side": side.lower(),
@@ -113,7 +190,9 @@ def place_post_only_order(
         body["no_price"] = price_cents
     r = signer.post(f"{KALSHI_BASE}/portfolio/orders", json=body)
     r.raise_for_status()
-    return r.json()
+    resp = r.json()
+    resp.setdefault("client_order_id", coid)
+    return resp
 
 
 def _load_best_model(paths: AppPaths, allow_cpu: bool = True) -> tuple[Any, str]:
@@ -200,16 +279,32 @@ def run_maker_cycle(
         )
         snap_by_ticker = {s["ticker"]: s for s in snapshots}
 
-        # 1. Monitor & auto-cancel stale resting orders (adverse selection / gamma cutoff)
-        resting_live = [] if config.dry_run else get_resting_orders(signer)
+        # 1. Monitor & auto-cancel ONLY maker-owned stale resting orders (H-4)
+        known_order_ids = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT order_id FROM maker_orders WHERE order_id IS NOT NULL"
+            ).fetchall()
+        }
+        resting_all = [] if config.dry_run else get_resting_orders(signer)
+        resting_live = [o for o in resting_all if is_maker_owned_order(o, known_order_ids)]
+        resting_ids = {str(o.get("order_id") or "") for o in resting_live if o.get("order_id")}
+
+        # H-9: Reconcile executed fills before evaluating new quotes
+        if not config.dry_run:
+            reconcile_maker_fills(con, get_fills(signer), resting_ids)
+
         canceled = 0
         active_tickers: set[str] = set()
+        resting_inv_by_ticker: dict[str, int] = {}
+        resting_inv_dollars = 0.0
 
         for order in resting_live:
             oid = order.get("order_id", "")
             tkr = order.get("ticker", "")
             side = str(order.get("side", "")).upper()
             bid_c = int(order.get("yes_price" if side == "YES" else "no_price", 0) or 0)
+            rem_cnt = int(order.get("remaining_count", order.get("count", 0)) or 0)
             snap = snap_by_ticker.get(tkr)
             mins = float(snap["mins_to_expiry"]) if snap else 0.0
 
@@ -243,35 +338,64 @@ def run_maker_cycle(
                     print(f"  [CANCEL] {tkr} {side} @{bid_c}c — {chk.reason}")
             else:
                 active_tickers.add(tkr)
+                resting_inv_by_ticker[tkr] = resting_inv_by_ticker.get(tkr, 0) + rem_cnt
+                resting_inv_dollars += rem_cnt * (bid_c / 100.0)
+
+        # H-5 & H-10: Fail closed on balance/positions in live mode, and compute inventory caps
+        inv_by_ticker: dict[str, int] = dict(resting_inv_by_ticker)
+        total_inv_dollars = resting_inv_dollars
+        can_post_new = True
+        if config.dry_run:
+            balance = 100.0
+        else:
+            balance = get_live_balance(signer)
+            pos_snap = fetch_positions_snapshot(signer)
+            if balance < 0.0:
+                print("[STOP] Maker failed to fetch live balance — skipping new quotes (fail closed)")
+                can_post_new = False
+            elif balance < config.min_balance:
+                print(
+                    f"[STOP] Maker balance ${balance:.2f} < min_balance ${config.min_balance:.2f} "
+                    "— skipping new quotes"
+                )
+                can_post_new = False
+            elif not pos_snap.ok:
+                print("[STOP] Maker failed to fetch live positions — skipping new quotes (fail closed)")
+                can_post_new = False
+            else:
+                for tkr, signed_pos in pos_snap.market_positions.items():
+                    inv_by_ticker[tkr] = inv_by_ticker.get(tkr, 0) + abs(int(signed_pos))
+                total_inv_dollars += pos_snap.total_open_cost
 
         # 2. Generate strictly passive resting quotes across open strikes
         quotes: list[MakerQuote] = []
-        for snap in snapshots:
-            if snap["ticker"] in active_tickers:
-                continue
-            fair_yes = _predict_fair_yes(model, model_type, snap, base_feats, ob_feats)
-            q = compute_maker_quote(
-                ticker=snap["ticker"],
-                strike=float(snap["strike"]),
-                spot_price=float(snap["spot_price"]),
-                fair_prob_yes=fair_yes,
-                yes_bid=snap["yes_bid"],
-                yes_ask=snap["yes_ask"],
-                no_bid=snap["no_bid"],
-                no_ask=snap["no_ask"],
-                mins_to_expiry=float(snap["mins_to_expiry"]),
-                ret_5m=float(snap["ret_5m"]),
-                cfg=config,
-            )
-            if q is not None:
-                quotes.append(q)
+        if can_post_new:
+            for snap in snapshots:
+                if snap["ticker"] in active_tickers:
+                    continue
+                fair_yes = _predict_fair_yes(model, model_type, snap, base_feats, ob_feats)
+                q = compute_maker_quote(
+                    ticker=snap["ticker"],
+                    strike=float(snap["strike"]),
+                    spot_price=float(snap["spot_price"]),
+                    fair_prob_yes=fair_yes,
+                    yes_bid=snap["yes_bid"],
+                    yes_ask=snap["yes_ask"],
+                    no_bid=snap["no_bid"],
+                    no_ask=snap["no_ask"],
+                    mins_to_expiry=float(snap["mins_to_expiry"]),
+                    ret_5m=float(snap["ret_5m"]),
+                    cfg=config,
+                )
+                if q is not None:
+                    quotes.append(q)
 
         quotes.sort(
             key=lambda q: (q.net_edge + (0.005 if q.is_longshot_fade else 0.0)),
             reverse=True,
         )
         slots_left = max(0, config.max_open_maker_orders - len(active_tickers))
-        selected = quotes[:slots_left]
+        selected = quotes[:slots_left] if can_post_new else []
 
         cur = con.execute(
             """INSERT INTO maker_runs
@@ -293,14 +417,28 @@ def run_maker_cycle(
         run_id = int(cur.lastrowid)
         con.commit()
 
-        balance = get_live_balance(signer) if not config.dry_run else 100.0
         posted = 0
         for q in selected:
-            count = max(1, int(config.stake_per_order_dollars / q.bid_dollars))
-            cost = round(count * q.bid_dollars, 4)
-            if not config.dry_run and balance >= 0 and cost > balance:
+            # H-10: Enforce per-ticker and aggregate inventory caps
+            held_tkr = inv_by_ticker.get(q.ticker, 0)
+            rem_tkr_cap = config.max_inventory_per_ticker - held_tkr
+            rem_total_dollars = config.max_total_inventory_dollars - total_inv_dollars
+            if rem_tkr_cap <= 0 or rem_total_dollars < q.bid_dollars:
+                print(
+                    f"  [SKIP-INV] {q.ticker}: inv={held_tkr}/{config.max_inventory_per_ticker}ct, "
+                    f"total=${total_inv_dollars:.2f}/${config.max_total_inventory_dollars:.2f}"
+                )
                 continue
 
+            max_dollars = min(config.stake_per_order_dollars, rem_total_dollars)
+            if not config.dry_run:
+                max_dollars = min(max_dollars, max(0.0, balance - config.min_balance))
+            count = min(int(max_dollars / q.bid_dollars), rem_tkr_cap)
+            if count < 1:
+                continue
+            cost = round(count * q.bid_dollars, 4)
+
+            coid: str | None = None
             if config.dry_run:
                 status, oid, err = "dry_run", None, None
                 print(
@@ -308,13 +446,20 @@ def run_maker_cycle(
                     f"(ask={q.ask_cents}c) — {q.reason}"
                 )
                 posted += 1
+                inv_by_ticker[q.ticker] = held_tkr + count
+                total_inv_dollars += cost
             else:
                 try:
-                    resp = place_post_only_order(signer, q.ticker, q.side, count, q.bid_cents)
+                    coid = f"{MAKER_CLIENT_ORDER_PREFIX}{q.ticker}-{uuid.uuid4().hex[:12]}"
+                    resp = place_post_only_order(
+                        signer, q.ticker, q.side, count, q.bid_cents, client_order_id=coid
+                    )
                     oid = resp.get("order", {}).get("order_id") or resp.get("order_id")
                     status, err = "resting", None
                     posted += 1
                     balance -= cost
+                    inv_by_ticker[q.ticker] = held_tkr + count
+                    total_inv_dollars += cost
                     print(
                         f"  [MAKER-POST] {q.side:3s} {q.ticker} {count}ct @ {q.bid_cents}c "
                         f"order_id={oid} — {q.reason}"
@@ -327,8 +472,9 @@ def run_maker_cycle(
                 """INSERT INTO maker_orders
                    (run_id, placed_at, ticker, strike, side, bid_cents, ask_cents,
                     count, cost_dollars, fair_prob, net_edge, is_longshot_fade,
-                    is_round_number, placed_spot, order_id, status, cancel_reason)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    is_round_number, placed_spot, order_id, client_order_id,
+                    filled_count, status, cancel_reason)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     run_id,
                     datetime.now(timezone.utc).isoformat(),
@@ -345,6 +491,8 @@ def run_maker_cycle(
                     1 if q.is_round_number else 0,
                     spot_ctx["spot_price"],
                     oid,
+                    coid,
+                    0,
                     status,
                     err,
                 ),

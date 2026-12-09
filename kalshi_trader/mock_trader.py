@@ -19,6 +19,7 @@ from typing import Any
 from .auth import KalshiSigner
 from .auto_trader import run_classifier
 from .config import KALSHI_BASE, AppPaths, TradingConfig
+from .fees import kalshi_taker_fee
 from .kalshi_client import get_next_settlement
 from .risk import compute_dynamic_limits, size_order_contracts
 
@@ -84,7 +85,8 @@ def _ensure_columns(con: sqlite3.Connection, table: str, cols: dict[str, str]) -
 
 def open_mock_db(db_path: Path, start_balance: float = 100.0) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=5.0)
+    con.execute("PRAGMA busy_timeout=5000")
     con.executescript(_MOCK_SCHEMA)
     _ensure_columns(
         con,
@@ -105,6 +107,7 @@ def open_mock_db(db_path: Path, start_balance: float = 100.0) -> sqlite3.Connect
             "mins_to_expiry": "REAL",
             "settled_at": "TEXT",
             "settlement_result": "TEXT",
+            "settle_attempts": "INTEGER DEFAULT 0",
         },
     )
     con.execute(
@@ -137,11 +140,20 @@ def _set_cfg_float(con: sqlite3.Connection, key: str, val: float) -> None:
 
 
 def settle_pending_mock_trades(
-    con: sqlite3.Connection, signer: KalshiSigner
+    con: sqlite3.Connection,
+    signer: KalshiSigner,
+    *,
+    fee_rate: float = 0.07,
+    max_attempts: int = 24,
 ) -> tuple[int, float]:
-    """Check Kalshi market settlement results for pending mock trades."""
+    """
+    Check Kalshi market settlement results for pending mock trades.
+    Deducts Kalshi taker fees (C-2) and expires permanently voided/unresolvable
+    trades after `max_attempts` so stuck rows don't suppress drawdown halts (M-6).
+    """
     pending = con.execute(
-        "SELECT id, ticker, side, count, cost_dollars FROM mock_trades WHERE status='pending'"
+        "SELECT id, ticker, side, count, price_cents, cost_dollars, COALESCE(settle_attempts, 0) "
+        "FROM mock_trades WHERE status='pending'"
     ).fetchall()
     if not pending:
         return 0, 0.0
@@ -151,7 +163,7 @@ def settle_pending_mock_trades(
     pnl_delta = 0.0
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    for tid, ticker, side, count, cost in pending:
+    for tid, ticker, side, count, price_cents, cost, attempts in pending:
         if ticker not in cache:
             try:
                 r = signer.get(f"{KALSHI_BASE}/markets/{ticker}")
@@ -162,20 +174,36 @@ def settle_pending_mock_trades(
 
         res = cache[ticker]
         if res not in ("yes", "no"):
+            next_att = int(attempts) + 1
+            if next_att >= max_attempts:
+                con.execute(
+                    "UPDATE mock_trades SET status='void', settle_attempts=?, settled_at=? WHERE id=?",
+                    (next_att, now_iso, tid),
+                )
+            else:
+                con.execute(
+                    "UPDATE mock_trades SET settle_attempts=? WHERE id=?",
+                    (next_att, tid),
+                )
             continue
 
         won = res == side.lower()
-        pnl = (int(count) * 1.0 - float(cost)) if won else -float(cost)
+        entry_price = float(price_cents) / 100.0 if price_cents else (float(cost) / max(int(count), 1))
+        fee = kalshi_taker_fee(entry_price, int(count), fee_rate)
+        pnl = (int(count) * 1.0 - float(cost) - fee) if won else (-float(cost) - fee)
         status = "win" if won else "loss"
         con.execute(
             "UPDATE mock_trades SET status=?, settled_at=?, settlement_result=?, pnl=? WHERE id=?",
             (status, now_iso, res, round(pnl, 4), tid),
         )
-        # Credit full payout on win (cost was deducted on placement)
+        # Credit payout minus taker fee on win (or deduct fee on loss; cost was deducted on placement)
         if won:
-            pnl_delta += int(count) * 1.0
+            pnl_delta += int(count) * 1.0 - fee
+        else:
+            pnl_delta -= fee
         resolved += 1
 
+    con.commit()
     if resolved:
         bal = _get_cfg_float(con, "virtual_balance", 100.0) + pnl_delta
         _set_cfg_float(con, "virtual_balance", bal)
@@ -185,26 +213,10 @@ def settle_pending_mock_trades(
 
 
 def run_mock_cycle() -> int:
+    # M-16: Shadow the exact live TradingConfig from env (only forcing dry_run=True)
+    # instead of silently substituting a different strategy.
     start_balance = float(os.environ.get("MOCK_START_BALANCE", "100.0"))
-    mock_min_edge = float(os.environ.get("MOCK_MIN_EDGE", "0.20"))
-    yes_min_edge = float(os.environ.get("YES_MIN_EDGE", "0.20"))
-    no_buffer = float(os.environ.get("NO_PROXIMITY_BUFFER", "0.0"))
-    proximity_guard = float(os.environ.get("MOCK_PROXIMITY_GUARD", "5.0"))
-
-    base_cfg = TradingConfig.from_env()
-    cfg = replace(
-        base_cfg,
-        dry_run=True,
-        min_edge=mock_min_edge,
-        yes_min_edge=yes_min_edge,
-        no_proximity_buffer=no_buffer,
-        skip_bearish_yes_below=os.environ.get("SKIP_BEARISH_YES_BELOW", "1") != "0",
-        skip_bullish_no_below=os.environ.get("SKIP_BULLISH_NO_BELOW", "1") != "0",
-        max_bankroll=float(os.environ.get("MAX_BANKROLL", "100.0")),
-        max_stake_dollars=float(os.environ.get("MAX_STAKE_DOLLARS", "5.0")),
-        max_run_dollars=float(os.environ.get("MAX_RUN_DOLLARS", "20.0")),
-        drawdown_halt=float(os.environ.get("DRAWDOWN_HALT", "0.40")),
-    )
+    cfg = replace(TradingConfig.from_env(), dry_run=True)
     paths = AppPaths.from_env()
 
     try:
@@ -215,9 +227,11 @@ def run_mock_cycle() -> int:
 
     con = open_mock_db(paths.mock_trader_db, start_balance=start_balance)
     try:
-        resolved, payout = settle_pending_mock_trades(con, signer)
+        resolved, payout = settle_pending_mock_trades(
+            con, signer, fee_rate=cfg.taker_fee_rate
+        )
         if resolved:
-            print(f"[SETTLE] Resolved {resolved} mock trade(s), credited ${payout:.2f}")
+            print(f"[SETTLE] Resolved {resolved} mock trade(s), net cash delta ${payout:+.2f}")
 
         bal_before = _get_cfg_float(con, "virtual_balance", start_balance)
         hwm = _get_cfg_float(con, "hwm", start_balance)
@@ -234,7 +248,7 @@ def run_mock_cycle() -> int:
 
         settlement_utc, mins, markets = get_next_settlement(
             signer,
-            cutoff_minutes=proximity_guard,
+            cutoff_minutes=cfg.cutoff_minutes,
             max_window_minutes=cfg.max_settlement_window_minutes,
         )
         if settlement_utc is None:

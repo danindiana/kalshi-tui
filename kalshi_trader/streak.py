@@ -6,12 +6,32 @@ consecutive-loss circuit breaker.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import AppPaths, TradingConfig
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON atomically via same-directory temp file + os.replace() (M-20)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def update_hwm(
@@ -37,18 +57,15 @@ def update_hwm(
     hwm = max(hwm, portfolio_value)
     drawdown_pct = (hwm - portfolio_value) / hwm if hwm > 0 else 0.0
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "hwm": round(hwm, 4),
-                "portfolio_value": round(portfolio_value, 4),
-                "drawdown_pct": round(drawdown_pct, 4),
-                "updated_at": now_fn().isoformat(),
-            },
-            f,
-            indent=2,
-        )
+    _atomic_write_json(
+        path,
+        {
+            "hwm": round(hwm, 4),
+            "portfolio_value": round(portfolio_value, 4),
+            "drawdown_pct": round(drawdown_pct, 4),
+            "updated_at": now_fn().isoformat(),
+        },
+    )
 
     return hwm, drawdown_pct
 
@@ -70,9 +87,7 @@ def load_streak(streak_path: Path | None = None) -> dict[str, Any]:
 
 def save_streak(state: dict[str, Any], streak_path: Path | None = None) -> None:
     path = streak_path or AppPaths.from_env().streak_json
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+    _atomic_write_json(path, state)
 
 
 def dominant_side_from_list(sides: list[str]) -> str | None:

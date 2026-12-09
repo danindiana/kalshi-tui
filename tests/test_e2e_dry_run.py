@@ -138,8 +138,11 @@ class TestEndToEndDryRun(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertTrue(paths.auto_trader_db.exists())
-            self.assertTrue(paths.hwm_json.exists())
-            self.assertTrue(paths.streak_json.exists())
+            # H-2: Dry runs write isolated hwm.dry.json / streak.dry.json, never polluting live state
+            self.assertTrue(paths.hwm_dry_json.exists())
+            self.assertTrue(paths.streak_dry_json.exists())
+            self.assertFalse(paths.hwm_json.exists())
+            self.assertFalse(paths.streak_json.exists())
 
             con = sqlite3.connect(str(paths.auto_trader_db))
             runs = con.execute("SELECT opportunities, trades_placed, dry_run FROM runs").fetchall()

@@ -47,30 +47,29 @@ async def schedule_job(db, job_id: str, run_after: datetime) -> bool:
 
 
 async def claim_due_job(db) -> str | None:
-    """Atomically claim one due pending job."""
+    """
+    Atomically claim one due pending job using UPDATE ... RETURNING id (H-6).
+    Guarantees at most one caller can claim any given job_id.
+    """
     now = datetime.now(timezone.utc).isoformat()
     async with db.execute(
-        "SELECT id FROM scheduled_jobs WHERE status='pending' AND run_after <= ? LIMIT 1",
-        (now,),
+        """
+        UPDATE scheduled_jobs
+        SET status = 'running', claimed_at = ?
+        WHERE id = (
+            SELECT id FROM scheduled_jobs
+            WHERE status = 'pending' AND run_after <= ?
+            ORDER BY run_after ASC
+            LIMIT 1
+        )
+        AND status = 'pending'
+        RETURNING id
+        """,
+        (now, now),
     ) as cur:
         row = await cur.fetchone()
-    if not row:
-        return None
-
-    job_id = row[0]
-    await db.execute(
-        "UPDATE scheduled_jobs SET status='running', claimed_at=? WHERE id=? AND status='pending'",
-        (now, job_id),
-    )
     await db.commit()
-
-    async with db.execute(
-        "SELECT status FROM scheduled_jobs WHERE id=?", (job_id,)
-    ) as cur:
-        check = await cur.fetchone()
-    if check and check[0] == "running":
-        return job_id
-    return None
+    return str(row[0]) if row else None
 
 
 async def complete_job(db, job_id: str, result: str = "ok") -> None:

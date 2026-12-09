@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/kalshi-tui
-EnvironmentFile=-%h/.config/kalshi-tui/trader.env
+EnvironmentFile=%h/.config/kalshi-tui/trader.env
 ExecStart=%h/kalshi-tui/.venv/bin/python -m kalshi_trader.cli maker --interval 30 --series KXBTCD
 Restart=always
 RestartSec=10

@@ -132,11 +132,18 @@ def load_ensemble(model_dir: Path | None = None, *, force_cpu: bool = False) -> 
 
 
 def bucket_for(mins: float, ensemble: list[tuple[str, float, float, Any]]) -> int:
-    """Return index of the bucket model responsible for horizon `mins`."""
+    """
+    Return index of the bucket model responsible for horizon `mins`.
+    If `mins` falls outside all bucket intervals, clamp to the nearest bucket
+    midpoint rather than silently returning index 0 (M-3).
+    """
     for i, (_, lo, hi, _) in enumerate(ensemble):
         if lo <= mins < hi:
             return i
-    return 0
+    return min(
+        range(len(ensemble)),
+        key=lambda i: min(abs(mins - ensemble[i][1]), abs(mins - ensemble[i][2])),
+    )
 
 
 def predict_proba_ensemble(

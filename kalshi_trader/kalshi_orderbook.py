@@ -47,8 +47,9 @@ def parse_orderbook_payload(
         return None
 
     yes_imbalance = yes_volume / total
-    best_yes_bid = int(yes_bids[0][0]) if yes_bids else 0
-    best_no_bid = int(no_bids[0][0]) if no_bids else 0
+    # Sort-order independent top-of-book (H-11: Kalshi returns levels ascending by price)
+    best_yes_bid = max(int(p) for p, _ in yes_bids) if yes_bids else 0
+    best_no_bid = max(int(p) for p, _ in no_bids) if no_bids else 0
     market_spread = 100 - best_yes_bid - best_no_bid
 
     return OrderbookSnapshot(

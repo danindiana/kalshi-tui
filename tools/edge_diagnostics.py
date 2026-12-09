@@ -82,10 +82,13 @@ if not args.json:
     print(f"Trend:    {trend_label}")
     print()
 
+from kalshi_trader.fees import kalshi_taker_fee
+
 rows = []
 for mk in sorted(markets, key=lambda m: m["strike"]):
     strike    = mk["strike"]
     yes_price = mk["yes_price"]
+    no_price  = mk["no_price"]
     dist      = (strike - current_price) / current_price
 
     if ob_feats is not None:
@@ -98,9 +101,10 @@ for mk in sorted(markets, key=lambda m: m["strike"]):
     if clf_prob > 0.5:
         side, model_prob, market_price = "YES", clf_prob, yes_price
     else:
-        side, model_prob, market_price = "NO",  1 - clf_prob, 1 - yes_price
+        side, model_prob, market_price = "NO",  1 - clf_prob, no_price
 
-    edge     = model_prob - market_price
+    fee      = kalshi_taker_fee(market_price, 1)
+    edge     = model_prob - (market_price + fee)
     yes_edge = clf_prob - yes_price   # always from YES perspective
 
     contract_cents = round(market_price * 100)
@@ -110,7 +114,7 @@ for mk in sorted(markets, key=lambda m: m["strike"]):
 
     rows.append({
         "strike": strike, "dist_pct": round(dist*100, 2),
-        "yes_price_c": round(yes_price * 100), "no_price_c": round((1-yes_price)*100),
+        "yes_price_c": round(yes_price * 100), "no_price_c": round(no_price * 100),
         "clf_prob": round(clf_prob, 4), "yes_edge": round(yes_edge, 4),
         "side": side, "model_prob": round(model_prob, 4),
         "market_price": round(market_price, 4), "edge": round(edge, 4),

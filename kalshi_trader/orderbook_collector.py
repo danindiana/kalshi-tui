@@ -28,7 +28,8 @@ INTERVAL = 60
 def init_db(path: Path | None = None) -> sqlite3.Connection:
     db_path = path or AppPaths.from_env().orderbook_db
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         """

@@ -117,12 +117,13 @@ class TestDaemonModelsAndCli(unittest.TestCase):
                         {"ticker": "T-NO", "strike": 85500.0, "side": "NO", "yes_price": 0.60, "no_price": 0.40, "model_prob": 0.70, "edge": 0.30},
                         count=5, cost=2.0, client_order_id="cid-1", order_id="o-1", status="placed",
                     )
-                    # Settle as "no" -> NO trade WINS net +$3.00!
+                    # Settle as "no" -> NO trade WINS net +$3.00 - $0.09 taker fee = +$2.91!
                     await sync_settlement_to_db(db, "T-NO", "no", "2026-06-02T17:00:00Z", 500, {})
-                    async with db.execute("SELECT status, pnl FROM daemon_trades WHERE ticker='T-NO'") as cur:
+                    async with db.execute("SELECT status, pnl, fee_dollars FROM daemon_trades WHERE ticker='T-NO'") as cur:
                         row = await cur.fetchone()
                     self.assertEqual(row["status"], "settled_win")
-                    self.assertAlmostEqual(row["pnl"], 3.0, places=4)
+                    self.assertAlmostEqual(row["fee_dollars"], 0.09, places=4)
+                    self.assertAlmostEqual(row["pnl"], 2.91, places=4)
 
                     # Place a YES trade (cost $3.00 for 5 contracts @ 60c) on ticker T-YES-LOSE
                     await insert_trade(
@@ -131,10 +132,11 @@ class TestDaemonModelsAndCli(unittest.TestCase):
                         count=5, cost=3.0, client_order_id="cid-2", order_id="o-2", status="placed",
                     )
                     await sync_settlement_to_db(db, "T-YES-LOSE", "no", "2026-06-02T17:00:00Z", 0, {})
-                    async with db.execute("SELECT status, pnl FROM daemon_trades WHERE ticker='T-YES-LOSE'") as cur:
+                    async with db.execute("SELECT status, pnl, fee_dollars FROM daemon_trades WHERE ticker='T-YES-LOSE'") as cur:
                         row2 = await cur.fetchone()
                     self.assertEqual(row2["status"], "settled_loss")
-                    self.assertAlmostEqual(row2["pnl"], -3.0, places=4)
+                    self.assertAlmostEqual(row2["fee_dollars"], 0.09, places=4)
+                    self.assertAlmostEqual(row2["pnl"], -3.09, places=4)
                 finally:
                     await db.close()
 

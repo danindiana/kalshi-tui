@@ -27,7 +27,8 @@ N_FEATURES = len(FEATURE_NAMES)
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=5.0)
+    con.execute("PRAGMA busy_timeout=5000")
     con.row_factory = sqlite3.Row
     return con
 

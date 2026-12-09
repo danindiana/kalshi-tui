@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import AppPaths
+from ..fees import kalshi_taker_fee
 
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -59,8 +60,10 @@ CREATE TABLE IF NOT EXISTS daemon_trades (
     strike          REAL,
     side            TEXT,
     count           INTEGER,
+    filled_count    INTEGER,
     price_cents     INTEGER,
     cost_dollars    REAL,
+    fee_dollars     REAL DEFAULT 0.0,
     model_prob      REAL,
     market_price    REAL,
     edge            REAL,
@@ -103,11 +106,48 @@ async def open_db(db_path: Path | None = None):
 
     path = db_path or AppPaths.from_env().daemon_db
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = await aiosqlite.connect(str(path))
+    db = await aiosqlite.connect(str(path), timeout=5.0)
     db.row_factory = aiosqlite.Row
+    await db.execute("PRAGMA busy_timeout=5000")
     await db.executescript(_SCHEMA)
+    # Idempotent migration for pre-existing daemon_trades tables (H-9, C-2)
+    async with db.execute("PRAGMA table_info(daemon_trades)") as cur:
+        existing = {r[1] for r in await cur.fetchall()}
+    for col, col_type in (("filled_count", "INTEGER"), ("fee_dollars", "REAL DEFAULT 0.0")):
+        if col not in existing:
+            await db.execute(f"ALTER TABLE daemon_trades ADD COLUMN {col} {col_type}")
     await db.commit()
     return db
+
+
+async def load_open_placed_orders(db) -> list[dict[str, Any]]:
+    """Rehydrate unsettled placed orders from DB on daemon startup (H-8)."""
+    rows: list[dict[str, Any]] = []
+    async with db.execute(
+        """SELECT ticker, side, order_id, placed_at, cost_dollars, strike
+           FROM daemon_trades WHERE status = 'placed'"""
+    ) as cur:
+        async for r in cur:
+            rows.append(
+                {
+                    "ticker": r["ticker"],
+                    "side": r["side"],
+                    "order_id": r["order_id"],
+                    "placed_at": r["placed_at"],
+                    "cost": float(r["cost_dollars"] or 0.0),
+                    "strike": float(r["strike"] or 0.0),
+                }
+            )
+    return rows
+
+
+async def update_order_fill_count(db, order_id: str, filled_count: int) -> None:
+    """Persist reconciled fill count from /portfolio/fills (H-9)."""
+    await db.execute(
+        "UPDATE daemon_trades SET filled_count = ? WHERE order_id = ?",
+        (int(filled_count), order_id),
+    )
+    await db.commit()
 
 
 async def load_state_from_db(db) -> dict[str, Any]:
@@ -206,10 +246,13 @@ async def sync_settlement_to_db(
     settled_time: str,
     revenue_cents: int,
     raw: dict[str, Any],
+    *,
+    fee_rate: float = 0.07,
 ) -> None:
     """
-    Record settlement and compute accurate side-aware net P&L for every placed
-    trade on `ticker` (win = count * $1 - cost_dollars; loss = -cost_dollars).
+    Record settlement and compute accurate side-aware, fill-aware, fee-adjusted
+    net P&L for every placed trade on `ticker` (C-2, H-9).
+    Uses `filled_count` when reconciled (0 filled -> status='unfilled', pnl=0.0).
     """
     res_lower = str(result).strip().lower()
     await db.execute(
@@ -220,19 +263,35 @@ async def sync_settlement_to_db(
     )
 
     if res_lower in ("yes", "no"):
-        await db.execute(
-            """
-            UPDATE daemon_trades
-            SET pnl = CASE
-                    WHEN LOWER(side) = ? THEN ROUND(count * 1.0 - cost_dollars, 4)
-                    ELSE ROUND(-cost_dollars, 4)
-                END,
-                status = CASE
-                    WHEN LOWER(side) = ? THEN 'settled_win'
-                    ELSE 'settled_loss'
-                END
-            WHERE ticker = ? AND status = 'placed'
-            """,
-            (res_lower, res_lower, ticker),
-        )
+        async with db.execute(
+            """SELECT id, side, count, filled_count, price_cents, cost_dollars
+               FROM daemon_trades WHERE ticker = ? AND status = 'placed'""",
+            (ticker,),
+        ) as cur:
+            trades = await cur.fetchall()
+
+        for tr in trades:
+            eff_count = tr["filled_count"] if tr["filled_count"] is not None else tr["count"]
+            eff_count = int(eff_count or 0)
+            if eff_count <= 0:
+                await db.execute(
+                    "UPDATE daemon_trades SET pnl = 0.0, fee_dollars = 0.0, status = 'unfilled' WHERE id = ?",
+                    (tr["id"],),
+                )
+                continue
+
+            entry_price = (
+                float(tr["price_cents"]) / 100.0
+                if tr["price_cents"]
+                else float(tr["cost_dollars"]) / max(int(tr["count"] or 1), 1)
+            )
+            eff_cost = eff_count * entry_price
+            fee = kalshi_taker_fee(entry_price, eff_count, fee_rate)
+            won = str(tr["side"]).lower() == res_lower
+            pnl = round((eff_count * 1.0 - eff_cost - fee) if won else (-eff_cost - fee), 4)
+            status = "settled_win" if won else "settled_loss"
+            await db.execute(
+                "UPDATE daemon_trades SET pnl = ?, fee_dollars = ?, status = ? WHERE id = ?",
+                (pnl, round(fee, 4), status, tr["id"]),
+            )
     await db.commit()

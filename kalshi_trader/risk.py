@@ -104,23 +104,49 @@ def size_order_contracts(
     remaining_run_budget: float,
     max_yes_stake_dollars: float,
     min_stake_dollars: float = 1.0,
+    fee_rate: float = 0.0,
 ) -> tuple[int, float, int, bool]:
     """
     Compute (count, cost_dollars, price_cents, yes_capped) for a trade.
-    Returns (0, 0.0, 0, False) if contract_price is non-positive or budget <= 0.
+
+    Hard-cap invariant (C-4): NEVER overrides `max_stake`, `remaining_run_budget`,
+    or `max_yes_stake_dollars` upward via a floor or `max(1, ...)`. If the
+    affordable capped stake cannot buy at least 1 contract (including fee) or
+    is below `min_stake_dollars`, returns (0, 0.0, 0, yes_capped).
     """
     if contract_price <= 0.0 or contract_price >= 1.0 or remaining_run_budget <= 0.0:
         return 0, 0.0, 0, False
 
-    raw_stake = bankroll * stake_pct
-    stake = min(raw_stake, max_stake, remaining_run_budget)
-    yes_capped = False
-    if side.upper() == "YES" and max_yes_stake_dollars > 0 and stake > max_yes_stake_dollars:
-        stake = max_yes_stake_dollars
-        yes_capped = True
+    from .fees import kalshi_taker_fee
 
-    stake = max(stake, min_stake_dollars)
-    count = max(1, int(stake / contract_price))
+    raw_stake = bankroll * stake_pct
+    cap_ceiling = min(max_stake, remaining_run_budget)
+    yes_capped = False
+    if side.upper() == "YES" and max_yes_stake_dollars > 0:
+        if min(raw_stake, cap_ceiling) > max_yes_stake_dollars:
+            yes_capped = True
+        cap_ceiling = min(cap_ceiling, max_yes_stake_dollars)
+
+    stake = min(raw_stake, cap_ceiling)
+    per_contract_fee = kalshi_taker_fee(contract_price, 1, fee_rate) if fee_rate > 0 else 0.0
+    unit_total = contract_price + per_contract_fee
+
+    if stake < min_stake_dollars or stake < unit_total:
+        return 0, 0.0, 0, yes_capped
+
+    count = int(stake / unit_total)
+    if count <= 0:
+        return 0, 0.0, 0, yes_capped
+
+    # Verify total cost (contracts * price + fee) respects hard cap_ceiling
+    total_fee = kalshi_taker_fee(contract_price, count, fee_rate) if fee_rate > 0 else 0.0
+    while count > 0 and (count * contract_price + total_fee) > cap_ceiling + 1e-9:
+        count -= 1
+        total_fee = kalshi_taker_fee(contract_price, count, fee_rate) if fee_rate > 0 else 0.0
+
+    if count <= 0:
+        return 0, 0.0, 0, yes_capped
+
     cost = count * contract_price
     price_cents = round(contract_price * 100)
     return count, cost, price_cents, yes_capped

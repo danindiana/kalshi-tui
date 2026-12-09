@@ -13,6 +13,7 @@ import pandas as pd
 import requests
 
 from .config import KALSHI_BASE
+from .fees import normalize_kalshi_price
 
 
 def event_ticker_of(market_ticker: str) -> str:
@@ -91,12 +92,22 @@ def parse_next_settlement(
         mins_away = (ct - now).total_seconds() / 60.0
         if cutoff_minutes < mins_away <= max_window_minutes:
             try:
+                yes_ask = normalize_kalshi_price(m, "yes_ask_dollars", "yes_ask")
+                no_ask = normalize_kalshi_price(m, "no_ask_dollars", "no_ask")
+                yes_bid = normalize_kalshi_price(m, "yes_bid_dollars", "yes_bid")
+                no_bid = normalize_kalshi_price(m, "no_bid_dollars", "no_bid")
+                if yes_ask is None and no_bid is not None:
+                    yes_ask = round(1.0 - no_bid, 4)
+                if no_ask is None and yes_bid is not None:
+                    no_ask = round(1.0 - yes_bid, 4)
                 by_close[ct].append(
                     {
                         "ticker": m["ticker"],
                         "strike": float(m.get("floor_strike", 0)),
-                        "yes_price": float(m.get("yes_ask_dollars", 0) or 0),
-                        "no_price": float(m.get("no_ask_dollars", 0) or 0),
+                        "yes_price": float(yes_ask or 0.0),
+                        "no_price": float(no_ask or 0.0),
+                        "yes_bid": yes_bid,
+                        "no_bid": no_bid,
                         "close_time": ct,
                     }
                 )
@@ -132,24 +143,29 @@ def get_next_settlement(
 
 @dataclass(frozen=True)
 class PositionsSnapshot:
-    """Single-request snapshot of open positions and per-event cost basis."""
+    """Tri-state single-request snapshot of open positions and per-event cost basis (H-3)."""
 
     total_open_cost: float
     market_positions: dict[str, int]
     cost_by_event: dict[str, float]
+    ok: bool = True
 
 
 def fetch_positions_snapshot(signer) -> PositionsSnapshot:
     """
     Fetch /portfolio/positions ONCE and extract total cost, per-market signed
     positions (+YES / -NO), and per-event dollar cost.
+    Returns ok=False on API failure so callers fail CLOSED instead of fabricating
+    settlement losses or bypassing reconciliation (H-3).
     """
     try:
         r = signer.get(f"{KALSHI_BASE}/portfolio/positions")
         r.raise_for_status()
         payload = r.json()
     except Exception:
-        return PositionsSnapshot(total_open_cost=0.0, market_positions={}, cost_by_event={})
+        return PositionsSnapshot(
+            total_open_cost=0.0, market_positions={}, cost_by_event={}, ok=False
+        )
 
     cost_by_event: dict[str, float] = {}
     for ev in payload.get("event_positions", []):
@@ -170,6 +186,7 @@ def fetch_positions_snapshot(signer) -> PositionsSnapshot:
         total_open_cost=total_cost,
         market_positions=market_positions,
         cost_by_event=cost_by_event,
+        ok=True,
     )
 
 
@@ -193,6 +210,19 @@ def get_resting_orders(signer, ticker: str | None = None) -> list[dict[str, Any]
         r = signer.get(url)
         r.raise_for_status()
         return r.json().get("orders", [])
+    except Exception:
+        return []
+
+
+def get_fills(signer, ticker: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    """Fetch recent executed fills from /portfolio/fills (H-9)."""
+    url = f"{KALSHI_BASE}/portfolio/fills?limit={limit}"
+    if ticker:
+        url += f"&ticker={ticker}"
+    try:
+        r = signer.get(url)
+        r.raise_for_status()
+        return r.json().get("fills", [])
     except Exception:
         return []
 
