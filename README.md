@@ -6,7 +6,7 @@ A unified, full-stack automated trading and monitoring suite for Kalshi `KXBTCD`
 - **Unified Python Trading Engine** (`kalshi_trader/`, CLI `kalshi-trader`) — timer-driven auto-trader, long-lived asyncio daemon, isolated mock/shadow trader, interactive paper trader, Gemini L2 orderbook collector, and live Kalshi orderbook conviction gate.
 - **ML Training & Recalibration Pipeline** (`training/`) — directional XGBoost + isotonic calibration (`CalibratedXGB`), 3-bucket horizon ensemble (`early`/`mid`/`late`), OB-coverage-gated weekly auto-retrainer, and per-side recalibration tools.
 - **Diagnostics & Reporting** (`tools/`) — trade/run history viewers, mock-trading gate evaluator, edge landscape diagnostics, and out-of-sample drift checker.
-- **Portable Systemd Units & Architecture Docs** (`systemd/`, `docs/`) — user-scoped systemd templates and 32 Graphviz architecture/gate-flow diagrams.
+- **Portable Systemd Units, Diagrams & Postmortems** (`systemd/`, `diagrams/`, `postmortems/`, `docs/`) — user-scoped systemd templates, 35 Graphviz architecture/gate-flow diagrams, and candid engineering postmortems documenting prior Claude build failures and empirical P&L findings.
 
 ---
 
@@ -34,11 +34,13 @@ kalshi-tui/
 ├── training/                 # XGBoost classifier, real-price residual trainer, ensemble, recalibration
 ├── tools/                    # Operational P&L, gate evaluation, and edge diagnostic scripts
 ├── systemd/                  # Portable user systemd service/timer templates
-├── docs/                     # Post-mortems, safety-gate specs, TUI guide, and Graphviz diagrams
+├── diagrams/                 # 35 Graphviz (.dot + .png) diagrams (monolith, engine, tui, mock)
+├── postmortems/              # Claude build audit, empirical P&L postmortem & incident history
+├── docs/                     # TUI guide, safety-gate specs, and research notes
 └── tests/                    # Unit & end-to-end tests exercising real production code
 ```
 
-See [docs/diagrams/engine/README.md](docs/diagrams/engine/README.md) and [docs/diagrams/tui/README.md](docs/diagrams/tui/README.md) for visual architecture and safety-gate flowcharts.
+See [diagrams/README.md](diagrams/README.md) for architecture and pipeline diagrams, and [postmortems/README.md](postmortems/README.md) for the full audit of historical bugs, unbuilt components, and empirical P&L findings.
 
 ---
 

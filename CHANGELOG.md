@@ -6,6 +6,7 @@
 - **Real-Price Market-Residual Trainer (`training/train_residual.py` + `ResidualXGB`)**: Learns log-odds residuals directly on top of live `logit(kalshi_yes_mid)` base margins using chronological expiry-grouped splits, evaluates strictly on real historical `yes_ask`/`no_ask` quotes with Kalshi's parabolic taker fee schedule, and gates deployment on beating Kalshi's own Brier score with positive fee-adjusted net P&L.
 - **Anti-Adverse-Selection Cap (`MAX_EDGE`)**: Added configurable upper edge cap (default `0.25`) to `TradingConfig` and `kalshi_trader/gates.py` (`SKIP-MAX-EDGE`) to reject extreme market disagreements.
 - **CLI & Systemd**: Added `kalshi-trader collect-markets`, `kalshi-trader train-residual`, and `systemd/kalshi-market-collector.service`.
+- **Top-Level `diagrams/` & `postmortems/`**: Promoted architecture diagrams to top-level `diagrams/` with 3 new v2.1.0 Graphviz diagrams (`diagrams/monolith/`), and added `postmortems/` with a full Claude build audit and empirical P&L postmortem.
 
 ## 2.0.0 — Monolithic Consolidation & Rationalization
 

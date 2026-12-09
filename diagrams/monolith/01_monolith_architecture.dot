@@ -1,0 +1,73 @@
+digraph MonolithArchitecture {
+    graph [bgcolor="#0d1117", pad="0.4", nodesep="0.5", ranksep="0.7", fontname="DejaVu Sans", label="Kalshi BTC Monolith (v2.1.0) — Unified Architecture", labelloc="t", fontsize=18, fontcolor="#58a6ff"];
+    node  [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=10, color="#30363d", fillcolor="#161b22", fontcolor="#e6edf3", margin="0.18,0.10"];
+    edge  [color="#8b949e", fontname="DejaVu Sans", fontsize=9, fontcolor="#8b949e", arrowsize=0.8];
+
+    subgraph cluster_feeds {
+        label="External Market & Exchange Feeds";
+        style="rounded,dashed"; color="#388bfd"; fontcolor="#58a6ff";
+        kalshi_api [label="Kalshi v2 REST API\n(KXBTCD Markets, Orderbook,\nPortfolio, Orders, Settlements)", color="#58a6ff", fillcolor="#0d2238"];
+        gemini_api [label="Gemini Public API\n(1m BTC/USD Candles &\nL2 Orderbook Depth)", color="#58a6ff", fillcolor="#0d2238"];
+    }
+
+    subgraph cluster_collectors {
+        label="Data Collectors (systemd user services)";
+        style="rounded"; color="#3fb950"; fontcolor="#3fb950";
+        mkt_col [label="market_collector.py\n(60s Kalshi Quotes +\nSettlement Backfill)", color="#3fb950", fillcolor="#0f291e"];
+        ob_col  [label="orderbook_collector.py\n(60s Gemini L2 Depth)", color="#3fb950", fillcolor="#0f291e"];
+    }
+
+    subgraph cluster_storage {
+        label="SQLite WAL Data & Artifacts (~/.local/share/kalshi-tui)";
+        style="rounded"; color="#d29922"; fontcolor="#d29922";
+        mkt_db  [label="kalshi_markets.db\n(market_snapshots +\nmarket_settlements)", shape=cylinder, color="#d29922", fillcolor="#2b2109"];
+        ob_db   [label="orderbook.db\n(L2 snapshots)", shape=cylinder, color="#d29922", fillcolor="#2b2109"];
+        trd_db  [label="auto_trader.db /\nmock_trader.db / daemon_trader.db", shape=cylinder, color="#d29922", fillcolor="#2b2109"];
+        models  [label="models/\nresidual_model.pkl\nclassifier_model.pkl", shape=folder, color="#d29922", fillcolor="#2b2109"];
+    }
+
+    subgraph cluster_train {
+        label="ML Training & Backtesting (training/)";
+        style="rounded"; color="#a371f7"; fontcolor="#d2a8ff";
+        res_tr  [label="train_residual.py\n(logit(yes_mid) base_margin +\nReal-Ask Fee Backtest)", color="#a371f7", fillcolor="#211636"];
+        clf_tr  [label="train_classifier.py /\ntrain_ensemble.py", color="#a371f7", fillcolor="#211636"];
+    }
+
+    subgraph cluster_core {
+        label="Unified Trading Engine (kalshi_trader/)";
+        style="rounded"; color="#f78166"; fontcolor="#ffa657";
+        shared  [label="Shared Core\nconfig.py | auth.py | features.py\ngates.py (incl. MAX_EDGE) | risk.py\nstreak.py | kalshi_orderbook.py", color="#f78166", fillcolor="#2c1610"];
+        runners [label="Execution Runners (kalshi-trader CLI)\nauto_trader.py | daemon/\nmock_trader.py | paper_trader.py", color="#f78166", fillcolor="#2c1610"];
+        bridge  [label="predict_json.py\n(JSON Bridge)", color="#f78166", fillcolor="#2c1610"];
+    }
+
+    subgraph cluster_tui {
+        label="Rust Ratatui Frontend (src/)";
+        style="rounded"; color="#39d353"; fontcolor="#56d364";
+        tui [label="kalshi-tui Binary\n7-Tab Live Dashboard &\n--paper-trade Wizard", color="#39d353", fillcolor="#0d2614"];
+    }
+
+    kalshi_api -> mkt_col [label="quotes + results"];
+    gemini_api -> mkt_col [label="1m candles"];
+    gemini_api -> ob_col  [label="L2 depth"];
+    mkt_col -> mkt_db;
+    ob_col  -> ob_db;
+    ob_db   -> mkt_col [style=dashed, label="optional L2"];
+
+    mkt_db -> res_tr [label="real asks + labels"];
+    res_tr -> models [label="if beats market Brier\n& net PnL > 0"];
+    ob_db  -> clf_tr;
+    clf_tr -> models;
+
+    models -> runners;
+    shared -> runners;
+    kalshi_api -> runners [dir=both, label="REST + RSA-PSS"];
+    gemini_api -> runners;
+    ob_db -> runners;
+    runners -> trd_db;
+
+    models -> bridge;
+    bridge -> tui [label="JSON"];
+    trd_db -> tui [label="read-only"];
+    kalshi_api -> tui [label="live markets/portfolio"];
+}

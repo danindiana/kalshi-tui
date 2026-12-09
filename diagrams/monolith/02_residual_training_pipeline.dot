@@ -1,0 +1,19 @@
+digraph ResidualTrainingPipeline {
+    graph [bgcolor="#0d1117", pad="0.4", nodesep="0.45", ranksep="0.6", fontname="DejaVu Sans", label="Real-Price Market-Residual Pipeline (v2.1.0)", labelloc="t", fontsize=18, fontcolor="#d2a8ff"];
+    node  [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=10, color="#30363d", fillcolor="#161b22", fontcolor="#e6edf3", margin="0.18,0.10"];
+    edge  [color="#8b949e", fontname="DejaVu Sans", fontsize=9, fontcolor="#8b949e", arrowsize=0.8];
+
+    collect [label="1. kalshi-trader collect-markets\nCapture live yes_bid/ask, no_bid/ask,\nrv_5m/15m/60m, ret_5m/15m/60m,\nRSI-14, MACD, optional L2 OB", color="#3fb950", fillcolor="#0f291e"];
+    settle  [label="2. Automatic Settlement Backfill\nResolve expired tickers via /markets/{ticker}\ninto market_settlements (yes | no)", color="#3fb950", fillcolor="#0f291e"];
+    split   [label="3. Expiry-Grouped Chronological Split\n70% earliest expiries -> Train\n15% next expiries -> Val (calibration)\n15% latest expiries -> Held-out Test\n(Zero same-expiry leakage)", color="#58a6ff", fillcolor="#0d2238"];
+    margin  [label="4. Residual XGBoost Fitting\nbase_margin = logit(kalshi_yes_mid)\nRegularized depth=3, min_child_weight=25\nLearns ONLY log-odds residual vs market", color="#a371f7", fillcolor="#211636"];
+    calib   [label="5. Isotonic Calibration (Val Split)\nWrapped in ResidualXGB", color="#a371f7", fillcolor="#211636"];
+    bt      [label="6. Real-Ask, Fee-Adjusted Backtest (Test)\nFill at real yes_ask / no_ask\nDeduct Kalshi fee: ceil(0.07*p*(1-p))\nEnforce MIN_EDGE <= edge <= MAX_EDGE (25%)\n1 trade max per (ticker, side)", color="#d29922", fillcolor="#2b2109"];
+    gate    [shape=diamond, label="Promotion Gate:\nbrier_model < brier_market\nAND net_pnl > 0\nAND bets >= 50?", color="#f85149", fillcolor="#361316"];
+    deploy  [label="PASS: Atomic Save\nmodels/residual_model.pkl\ndeployable = true", color="#3fb950", fillcolor="#0f291e"];
+    reject  [label="FAIL: Hold / Stay DRY_RUN=1\nLog metrics only\n(No false promotion)", color="#f85149", fillcolor="#361316"];
+
+    collect -> settle -> split -> margin -> calib -> bt -> gate;
+    gate -> deploy [label="YES", color="#3fb950", fontcolor="#3fb950"];
+    gate -> reject [label="NO", color="#f85149", fontcolor="#f85149"];
+}
