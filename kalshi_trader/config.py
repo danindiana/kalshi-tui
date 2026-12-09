@@ -71,6 +71,10 @@ class AppPaths:
         return self.data_dir / "orderbook.db"
 
     @property
+    def kalshi_markets_db(self) -> Path:
+        return self.data_dir / "kalshi_markets.db"
+
+    @property
     def hwm_json(self) -> Path:
         return self.data_dir / "hwm.json"
 
@@ -81,6 +85,14 @@ class AppPaths:
     @property
     def classifier_model(self) -> Path:
         return self.model_dir / "classifier_model.pkl"
+
+    @property
+    def residual_model(self) -> Path:
+        return self.model_dir / "residual_model.pkl"
+
+    @property
+    def residual_metrics(self) -> Path:
+        return self.model_dir / "residual_metrics.json"
 
     @property
     def training_metrics(self) -> Path:
@@ -139,6 +151,7 @@ class TradingConfig:
 
     # Per-strike gates
     min_edge: float = 0.05
+    max_edge: float = 0.25
     yes_min_edge: float | None = None
     min_conviction: float = 0.15
     min_contract_cents: float = 10.0
@@ -188,6 +201,7 @@ class TradingConfig:
             consec_loss_halt=_env_int("CONSEC_LOSS_HALT", 2),
             bias_cooldown_mins=_env_int("BIAS_COOLDOWN_MINS", 60),
             min_edge=_env_float("MIN_EDGE", 0.05),
+            max_edge=_env_float("MAX_EDGE", 0.25),
             yes_min_edge=yes_min_edge,
             min_conviction=_env_float("MIN_CONVICTION", 0.15),
             min_contract_cents=_env_float("MIN_CONTRACT_CENTS", 10.0),

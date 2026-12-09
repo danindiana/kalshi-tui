@@ -26,6 +26,7 @@ Optional supporting services:
 
 ```bash
 systemctl --user enable --now kalshi-ob-collector.service
+systemctl --user enable --now kalshi-market-collector.service
 systemctl --user enable --now kalshi-mock-trader.timer
 systemctl --user enable --now kalshi-auto-retrain.timer
 ```

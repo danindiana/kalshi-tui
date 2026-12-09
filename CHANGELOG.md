@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0 — Real-Price Market Collector & Residual Trainer
+
+- **Kalshi Market-Price & Settlement Collector (`kalshi_trader/market_collector.py`)**: Continuously records real Kalshi `KXBTCD` bid/ask/mid/spread/volume/OI alongside BTC spot, multi-window realized volatility (`rv_5m`, `rv_15m`, `rv_60m`), log returns (`ret_5m`, `ret_15m`, `ret_60m`), Wilder RSI-14, MACD, and optional Gemini L2 OB features into `kalshi_markets.db`, and automatically backfills settlement results.
+- **Real-Price Market-Residual Trainer (`training/train_residual.py` + `ResidualXGB`)**: Learns log-odds residuals directly on top of live `logit(kalshi_yes_mid)` base margins using chronological expiry-grouped splits, evaluates strictly on real historical `yes_ask`/`no_ask` quotes with Kalshi's parabolic taker fee schedule, and gates deployment on beating Kalshi's own Brier score with positive fee-adjusted net P&L.
+- **Anti-Adverse-Selection Cap (`MAX_EDGE`)**: Added configurable upper edge cap (default `0.25`) to `TradingConfig` and `kalshi_trader/gates.py` (`SKIP-MAX-EDGE`) to reject extreme market disagreements.
+- **CLI & Systemd**: Added `kalshi-trader collect-markets`, `kalshi-trader train-residual`, and `systemd/kalshi-market-collector.service`.
+
 ## 2.0.0 — Monolithic Consolidation & Rationalization
 
 Consolidated 15+ scattered Kalshi project directories (`kalshi-tui`, `kalshi-btc-trader`, `kalshi_master_workspace`, `2026-05-16-daemon`, `2026-05-16-mock-trading`, recalibration research, and post-mortem suites) into a single maintainable repository.

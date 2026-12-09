@@ -8,8 +8,10 @@ Usage:
   kalshi-trader paper        Run an interactive paper-trading session
   kalshi-trader mock         Run one shadow/mock trading cycle against mock_trader.db
   kalshi-trader predict      Print live classifier prediction JSON (used by kalshi-tui)
-  kalshi-trader collect-ob   Collect Gemini L2 order book snapshots to orderbook.db
-  kalshi-trader sentiment    Show current Kalshi KXBTCD strike prices & volume
+  kalshi-trader collect-ob       Collect Gemini L2 order book snapshots to orderbook.db
+  kalshi-trader collect-markets  Collect live Kalshi KXBTCD quotes & settlements to kalshi_markets.db
+  kalshi-trader train-residual   Train & backtest real-price residual model on kalshi_markets.db
+  kalshi-trader sentiment        Show current Kalshi KXBTCD strike prices & volume
 """
 
 from __future__ import annotations
@@ -40,6 +42,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ob.add_argument("--once", action="store_true")
     p_ob.add_argument("--tail", type=int, default=0)
     p_ob.add_argument("--interval", type=int, default=60)
+
+    p_mkt = sub.add_parser(
+        "collect-markets", help="Collect live Kalshi market quotes and settlement outcomes"
+    )
+    p_mkt.add_argument("--once", action="store_true")
+    p_mkt.add_argument("--backfill-only", action="store_true")
+    p_mkt.add_argument("--stats", action="store_true")
+    p_mkt.add_argument("--interval", type=int, default=60)
+    p_mkt.add_argument("--series", default="KXBTCD")
+
+    p_res = sub.add_parser(
+        "train-residual", help="Train real-price market-residual classifier on kalshi_markets.db"
+    )
+    p_res.add_argument("--min-edge", type=float, default=0.05)
+    p_res.add_argument("--max-edge", type=float, default=0.25)
+    p_res.add_argument("--fee-rate", type=float, default=0.07)
+    p_res.add_argument("--min-bets", type=int, default=50)
+    p_res.add_argument("--gpu", action="store_true")
+    p_res.add_argument("--force", action="store_true")
 
     p_sent = sub.add_parser("sentiment", help="Display open Kalshi BTC strikes")
     p_sent.add_argument("--series", default="KXBTCD")
@@ -80,6 +101,31 @@ def main(argv: list[str] | None = None) -> int:
         if args.tail:
             ob_args.extend(["--tail", str(args.tail)])
         return ob_main(ob_args)
+
+    if args.command == "collect-markets":
+        from .market_collector import main as mkt_main
+        mkt_args = ["--interval", str(args.interval), "--series", args.series]
+        if args.once:
+            mkt_args.append("--once")
+        if args.backfill_only:
+            mkt_args.append("--backfill-only")
+        if args.stats:
+            mkt_args.append("--stats")
+        return mkt_main(mkt_args)
+
+    if args.command == "train-residual":
+        from training.train_residual import main as res_main
+        res_args = [
+            "--min-edge", str(args.min_edge),
+            "--max-edge", str(args.max_edge),
+            "--fee-rate", str(args.fee_rate),
+            "--min-bets", str(args.min_bets),
+        ]
+        if args.gpu:
+            res_args.append("--gpu")
+        if args.force:
+            res_args.append("--force")
+        return res_main(res_args)
 
     if args.command == "sentiment":
         from .kalshi_client import analyze_sentiment

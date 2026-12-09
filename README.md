@@ -29,8 +29,9 @@ kalshi-tui/
 │   ├── mock_trader.py        # Isolated shadow trader writing to mock_trader.db
 │   ├── predict_json.py       # JSON classifier bridge for Rust TUI
 │   ├── orderbook_collector.py# Continuous Gemini L2 snapshot collector
+│   ├── market_collector.py   # Real-time Kalshi KXBTCD bid/ask & settlement collector
 │   └── daemon/               # Asyncio supervisor (persistent aiohttp, aiosqlite WAL, state machine)
-├── training/                 # XGBoost classifier, 3-bucket ensemble, auto-retrain, recalibration
+├── training/                 # XGBoost classifier, real-price residual trainer, ensemble, recalibration
 ├── tools/                    # Operational P&L, gate evaluation, and edge diagnostic scripts
 ├── systemd/                  # Portable user systemd service/timer templates
 ├── docs/                     # Post-mortems, safety-gate specs, TUI guide, and Graphviz diagrams
@@ -91,6 +92,13 @@ kalshi-trader mock
 # Collect Gemini L2 orderbook snapshots for ML training
 kalshi-trader collect-ob --once
 
+# Collect real Kalshi bid/ask quotes & settlements for residual modeling
+kalshi-trader collect-markets --once
+kalshi-trader collect-markets --stats
+
+# Train & backtest the real-price market-residual classifier (strictly vs real Kalshi asks + fees)
+kalshi-trader train-residual --min-edge 0.05 --max-edge 0.25
+
 # Inspect live Kalshi KXBTCD strike pricing
 kalshi-trader sentiment
 ```
@@ -106,7 +114,7 @@ Every live and daemon cycle enforces a layered defense-in-depth pipeline defined
 | **Account** | `MIN_BALANCE`, `DRAWDOWN_HALT` | Halt if cash falls below floor or portfolio (cash + open cost) drops ≥30% from HWM |
 | **Account** | `CONSEC_LOSS_HALT` / `BIAS_COOLDOWN_MINS` | Pause trading for 60 min after 2 consecutive losing settlements |
 | **Sizing** | Ratchet limits + `MAX_YES_STAKE_DOLLARS` | Scale daily/run/trade caps with live bankroll; cap YES stake at $2.50 |
-| **Per-Strike** | `MIN_EDGE`, `MIN_CONVICTION` | Require model edge ≥5% and `|p - 0.5| ≥ 0.15` (reject coin-flips) |
+| **Per-Strike** | `MIN_EDGE`, `MAX_EDGE`, `MIN_CONVICTION` | Require edge in `[5%, 25%]` (anti-adverse-selection upper cap) and `|p - 0.5| ≥ 0.15` |
 | **Per-Strike** | `MIN/MAX_CONTRACT_CENTS`, `MAX_PROB_RATIO` | Reject illiquid penny/95c+ contracts and >3x model/market divergences |
 | **Trend** | MACD Defensive Gate + `TREND_SUPPRESS_NO_ABOVE` | Suppress counter-trend bets during sustained rallies/selloffs |
 | **Direction** | `SKIP_BEARISH_YES_BELOW`, `NO_PROXIMITY_BUFFER` | Block historically negative-EV YES-below-spot and tight NO strikes |

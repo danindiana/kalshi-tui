@@ -75,13 +75,19 @@ def evaluate_strike_gates(
     """
     side_up = side.upper()
 
-    # 1. Edge floor (with optional stricter YES floor)
+    # 1. Edge floor (with optional stricter YES floor) and upper anti-adverse-selection cap
     min_edge = cfg.min_edge
     if side_up == "YES" and cfg.yes_min_edge is not None:
         min_edge = max(min_edge, cfg.yes_min_edge)
     if edge < min_edge:
         return GateDecision(
             False, f"edge {edge*100:.1f}% < {min_edge*100:.1f}% min", tag="SKIP-EDGE"
+        )
+    if cfg.max_edge > 0 and edge > cfg.max_edge:
+        return GateDecision(
+            False,
+            f"edge {edge*100:.1f}% > {cfg.max_edge*100:.1f}% max (adverse-selection cap)",
+            tag="SKIP-MAX-EDGE",
         )
 
     # 2. Conviction floor: |clf_prob - 0.5|

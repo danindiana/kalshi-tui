@@ -41,12 +41,43 @@ class CalibratedXGB:
         return np.column_stack([1.0 - p, p])
 
 
+def _logit(p: np.ndarray) -> np.ndarray:
+    clipped = np.clip(np.asarray(p, dtype="float64"), 1e-4, 1.0 - 1e-4)
+    return np.log(clipped / (1.0 - clipped))
+
+
+class ResidualXGB:
+    """
+    Market-residual classifier: uses logit(kalshi_yes_mid) as the XGBoost
+    base_margin so the booster learns ONLY the log-odds correction on top of
+    live Kalshi pricing, followed by isotonic calibration.
+    """
+
+    def __init__(self, clf: Any, calibrator: Any, feature_names: list[str], mid_col_idx: int):
+        self.clf = clf
+        self.calibrator = calibrator
+        self.feature_names = list(feature_names)
+        self.mid_col_idx = int(mid_col_idx)
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        arr = np.asarray(X, dtype="float32")
+        base_margin = _logit(arr[:, self.mid_col_idx])
+        raw = self.clf.predict_proba(arr, base_margin=base_margin)[:, 1]
+        if self.calibrator is not None:
+            p = np.clip(self.calibrator.predict(raw), 0.001, 0.999)
+        else:
+            p = np.clip(raw, 0.001, 0.999)
+        return np.column_stack([1.0 - p, p])
+
+
 class _CompatUnpickler(pickle.Unpickler):
-    """Redirect legacy __main__.CalibratedXGB references to our canonical class."""
+    """Redirect legacy __main__ classifier references to canonical classes."""
 
     def find_class(self, module: str, name: str) -> Any:
         if name == "CalibratedXGB":
             return CalibratedXGB
+        if name == "ResidualXGB":
+            return ResidualXGB
         return super().find_class(module, name)
 
 

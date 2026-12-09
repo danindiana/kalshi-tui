@@ -91,21 +91,31 @@ class TestEndToEndDryRun(unittest.TestCase):
                 elif "/markets" in url:
                     resp.json.return_value = {
                         "markets": [
+                            # +20% edge (0.82 - 0.62) -> passes [5%, 25%]
                             {
                                 "ticker": "KXBTCD-26JUN0218-T85250",
                                 "close_time": close_time,
                                 "floor_strike": 85250.0,
-                                "yes_ask_dollars": 0.52,
-                                "no_ask_dollars": 0.48,
+                                "yes_ask_dollars": 0.62,
+                                "no_ask_dollars": 0.38,
                             },
+                            # +12% edge (0.82 - 0.70) -> passes [5%, 25%]
                             {
                                 "ticker": "KXBTCD-26JUN0218-T85500",
                                 "close_time": close_time,
                                 "floor_strike": 85500.0,
+                                "yes_ask_dollars": 0.70,
+                                "no_ask_dollars": 0.30,
+                            },
+                            # +42% edge (0.82 - 0.40) -> blocked by MAX_EDGE=0.25 adverse-selection cap!
+                            {
+                                "ticker": "KXBTCD-26JUN0218-T85750",
+                                "close_time": close_time,
+                                "floor_strike": 85750.0,
                                 "yes_ask_dollars": 0.40,
                                 "no_ask_dollars": 0.60,
                             },
-                            # Strike <= spot should be blocked by SKIP_BEARISH_YES_BELOW
+                            # Strike <= spot -> blocked by SKIP_BEARISH_YES_BELOW
                             {
                                 "ticker": "KXBTCD-26JUN0218-T84750",
                                 "close_time": close_time,
