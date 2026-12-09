@@ -1,0 +1,13 @@
+[Unit]
+Description=Kalshi BTC Classifier Auto-Retrain Pipeline
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/kalshi-tui
+EnvironmentFile=-%h/.config/kalshi-tui/trader.env
+ExecStart=%h/kalshi-tui/.venv/bin/python training/auto_retrain.py
+StandardOutput=append:%h/.local/share/kalshi-tui/auto_retrain.log
+StandardError=append:%h/.local/share/kalshi-tui/auto_retrain.log
+TimeoutStartSec=1800

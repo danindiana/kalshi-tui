@@ -16,6 +16,15 @@ fn config_dir() -> PathBuf {
     }
 }
 
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{home}/{rest}");
+        }
+    }
+    path.to_string()
+}
+
 fn config_path() -> PathBuf { config_dir().join("config.toml") }
 fn default_key_path() -> PathBuf { config_dir().join("private_key.pem") }
 
@@ -54,10 +63,11 @@ impl KalshiConfig {
             );
         }
 
-        let private_key_path = map
-            .get("private_key_path")
-            .cloned()
-            .unwrap_or_else(|| default_key_path().display().to_string());
+        let private_key_path = expand_tilde(
+            &map.get("private_key_path")
+                .cloned()
+                .unwrap_or_else(|| default_key_path().display().to_string()),
+        );
 
         if !Path::new(&private_key_path).exists() {
             bail!("Private key not found at {private_key_path}");
@@ -66,6 +76,7 @@ impl KalshiConfig {
         Ok(KalshiConfig { key_id, private_key_path })
     }
 
+    #[allow(dead_code)]
     pub fn is_configured() -> bool {
         Self::load().is_ok()
     }
@@ -121,5 +132,49 @@ impl KalshiSigner {
         headers.insert("KALSHI-ACCESS-SIGNATURE".into(), B64.encode(&sig));
         headers.insert("KALSHI-ACCESS-TIMESTAMP".into(), ts_str);
         Ok(headers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_leaves_absolute_paths_untouched() {
+        assert_eq!(expand_tilde("/etc/kalshi/key.pem"), "/etc/kalshi/key.pem");
+    }
+
+    #[test]
+    fn expand_tilde_expands_home_prefix() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            assert_eq!(
+                expand_tilde("~/.config/kalshi-tui/private_key.pem"),
+                format!("{home}/.config/kalshi-tui/private_key.pem")
+            );
+        }
+    }
+
+    #[test]
+    fn rsa_pss_signing_produces_required_headers() {
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let signer = KalshiSigner {
+            key_id: "test-key-id".into(),
+            pkey,
+        };
+        let headers = signer
+            .auth_headers(
+                "GET",
+                "https://api.elections.kalshi.com/trade-api/v2/portfolio/balance?limit=10",
+            )
+            .unwrap();
+        assert_eq!(headers.get("KALSHI-ACCESS-KEY").unwrap(), "test-key-id");
+        assert!(!headers.get("KALSHI-ACCESS-SIGNATURE").unwrap().is_empty());
+        assert!(headers
+            .get("KALSHI-ACCESS-TIMESTAMP")
+            .unwrap()
+            .parse::<u128>()
+            .is_ok());
     }
 }

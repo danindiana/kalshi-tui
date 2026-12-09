@@ -88,6 +88,7 @@ pub enum TradeOutcome {
     Open,
 }
 
+#[allow(dead_code)]
 impl TradeOutcome {
     pub fn label(self) -> &'static str {
         match self {
@@ -98,6 +99,7 @@ impl TradeOutcome {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AutoTradeRecord {
     pub id: i64,
@@ -165,6 +167,7 @@ impl Tab {
 
 // ── Input / confirm state ─────────────────────────────────────────────────────
 
+#[allow(dead_code)]
 #[derive(Debug, Default, Clone)]
 pub enum InputMode {
     #[default]

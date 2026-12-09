@@ -17,9 +17,8 @@ use tokio::{
 };
 use std::process::Stdio;
 
-const VENV_PYTHON: &str = "/home/jeb/programs/gemini_trader/venv/bin/python";
-const PAPER_TRADER: &str =
-    "/home/jeb/Documents/claude_creations/kalshi_master_workspace/scripts/paper_trader.py";
+const DEFAULT_PYTHON: &str = "python3";
+const DEFAULT_PAPER_MODULE: &str = "kalshi_trader.paper_trader";
 
 // ── State machine ─────────────────────────────────────────────────────────────
 
@@ -269,16 +268,24 @@ pub async fn run_wizard(
                         state.proc_done = false;
 
                         let python = std::env::var("KALSHI_TUI_PYTHON_BIN")
-                            .unwrap_or_else(|_| VENV_PYTHON.into());
-                        let script = std::env::var("KALSHI_TUI_PAPER_TRADER")
-                            .unwrap_or_else(|_| PAPER_TRADER.into());
+                            .unwrap_or_else(|_| DEFAULT_PYTHON.into());
+                        let script_override = std::env::var("KALSHI_TUI_PAPER_TRADER")
+                            .or_else(|_| std::env::var("KALSHI_TUI_PAPER_SCRIPT"))
+                            .ok()
+                            .filter(|s| !s.trim().is_empty());
 
                         let balance_arg    = state.balance.to_string();
                         let cycles_arg     = state.max_cycles.to_string();
                         let max_trades_arg = state.max_trades.to_string();
 
-                        match Command::new(&python)
-                            .arg(&script)
+                        let mut cmd = Command::new(&python);
+                        if let Some(script) = script_override {
+                            cmd.arg(script);
+                        } else {
+                            cmd.arg("-m").arg(DEFAULT_PAPER_MODULE);
+                        }
+
+                        match cmd
                             .arg("--balance").arg(&balance_arg)
                             .arg("--max-cycles").arg(&cycles_arg)
                             .arg("--max-trades").arg(&max_trades_arg)

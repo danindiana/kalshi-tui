@@ -36,6 +36,7 @@ pub struct RawMarket {
 
 // ── Normalised market data ───────────────────────────────────────────────────
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Market {
     pub ticker: String,
@@ -117,41 +118,49 @@ pub async fn fetch_btc_spot() -> Result<f64> {
 
 // ── Classifier model subprocess ───────────────────────────────────────────────
 //
-// The TUI shells out to a Python classifier script for inference. Both paths
-// are overridable via environment:
-//   KALSHI_TUI_PYTHON_BIN     — path to python interpreter (venv recommended)
-//   KALSHI_TUI_PREDICT_SCRIPT — path to predict_classifier_json.py
-// Defaults assume the sibling gemini_trader layout; adjust or set env vars
-// to match your setup.
+// The TUI shells out to the Python classifier bridge for inference.
+// Overridable via environment:
+//   KALSHI_TUI_PYTHON_BIN     — path to python interpreter (default: "python3")
+//   KALSHI_TUI_PREDICT_SCRIPT — optional explicit script path; when unset,
+//                               runs `python3 -m kalshi_trader.predict_json`
 
 fn python_bin() -> String {
     std::env::var("KALSHI_TUI_PYTHON_BIN")
         .unwrap_or_else(|_| "python3".to_string())
 }
 
-fn predict_script() -> String {
+fn predict_script_override() -> Option<String> {
     std::env::var("KALSHI_TUI_PREDICT_SCRIPT")
-        .unwrap_or_else(|_| "predict_classifier_json.py".to_string())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 pub async fn poll_model() -> Result<ModelOutput> {
     let py = python_bin();
-    let script = predict_script();
-    let out = Command::new(&py)
-        .arg(&script)
+    let script_opt = predict_script_override();
+    let mut cmd = Command::new(&py);
+    let label = if let Some(ref script) = script_opt {
+        cmd.arg(script);
+        format!("{py} {script}")
+    } else {
+        cmd.arg("-m").arg("kalshi_trader.predict_json");
+        format!("{py} -m kalshi_trader.predict_json")
+    };
+
+    let out = cmd
         .stderr(Stdio::piped())
         .output()
         .await
         .with_context(|| {
             format!(
-                "failed to spawn `{py} {script}` — set KALSHI_TUI_PYTHON_BIN and \
-                 KALSHI_TUI_PREDICT_SCRIPT if these paths are wrong"
+                "failed to spawn `{label}` — set KALSHI_TUI_PYTHON_BIN and \
+                 KALSHI_TUI_PREDICT_SCRIPT if needed"
             )
         })?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("{script} exited {} — {}", out.status, stderr.trim());
+        anyhow::bail!("{label} exited {} — {}", out.status, stderr.trim());
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -173,6 +182,7 @@ pub struct Balance {
     pub payout: Option<i64>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct Position {
     pub ticker: String,
@@ -184,12 +194,14 @@ pub struct Position {
     pub resting_orders_count: i32,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct PositionsResponse {
     pub market_positions: Vec<Position>,
     pub event_positions: Option<Vec<serde_json::Value>>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct Order {
     pub order_id: String,

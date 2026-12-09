@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Kalshi BTC Classifier Auto-Retrain
+
+[Timer]
+OnCalendar=Sun 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

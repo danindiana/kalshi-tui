@@ -1,0 +1,122 @@
+"""
+model_loader.py — Safe classifier & multi-horizon ensemble loader.
+
+Handles CalibratedXGB instances pickled either under `__main__.CalibratedXGB`
+(from older CLI runs of train_classifier.py) or `training.train_classifier.CalibratedXGB`.
+"""
+
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .config import AppPaths
+
+# Horizon buckets (mins_to_expiry half-open intervals [lo, hi))
+ENSEMBLE_BUCKETS = [
+    ("early", 10.0, 25.0, "classifier_early.pkl"),
+    ("mid", 25.0, 50.0, "classifier_mid.pkl"),
+    ("late", 50.0, 90.1, "classifier_late.pkl"),
+]
+
+DEFAULT_MODEL_NAME = "classifier_model.pkl"
+
+
+class CalibratedXGB:
+    """
+    Canonical wrapper around an XGBoost/GBT classifier plus an isotonic
+    calibrator, matching the pickled production artifact interface.
+    """
+
+    def __init__(self, clf: Any, calibrator: Any):
+        self.clf = clf
+        self.calibrator = calibrator
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        raw = self.clf.predict_proba(X)[:, 1]
+        p = np.clip(self.calibrator.predict(raw), 0.001, 0.999)
+        return np.column_stack([1.0 - p, p])
+
+
+class _CompatUnpickler(pickle.Unpickler):
+    """Redirect legacy __main__.CalibratedXGB references to our canonical class."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if name == "CalibratedXGB":
+            return CalibratedXGB
+        return super().find_class(module, name)
+
+
+def load_classifier(path: Path | None = None, *, force_cpu: bool = False) -> Any:
+    """Load a single pickled classifier wrapper from disk."""
+    model_path = path or AppPaths.from_env().classifier_model
+    with open(model_path, "rb") as f:
+        clf = _CompatUnpickler(f).load()
+
+    if force_cpu:
+        try:
+            clf.clf.get_booster().set_param({"device": "cpu"})
+        except Exception:
+            pass
+    return clf
+
+
+def detect_expected_features(clf: Any) -> tuple[int, int]:
+    """Return (n_total_features, n_ob_features) expected by a loaded classifier."""
+    inner = getattr(clf, "clf", clf)
+    n_expected = int(getattr(inner, "n_features_in_", 8))
+    return n_expected, max(0, n_expected - 8)
+
+
+def load_ensemble(model_dir: Path | None = None, *, force_cpu: bool = False) -> list[tuple[str, float, float, Any]]:
+    """
+    Load available multi-horizon bucket models [(tag, lo, hi, model), ...].
+    Falls back to [("all", 0.0, 1e9, default_model)] when bucket models are absent.
+    """
+    base = model_dir or AppPaths.from_env().model_dir
+    loaded = []
+    for tag, lo, hi, fname in ENSEMBLE_BUCKETS:
+        p = base / fname
+        if p.exists():
+            loaded.append((tag, lo, hi, load_classifier(p, force_cpu=force_cpu)))
+
+    if loaded:
+        return loaded
+
+    default = base / DEFAULT_MODEL_NAME
+    if not default.exists():
+        raise FileNotFoundError(f"No ensemble models found and default {default} missing")
+    return [("all", 0.0, 1e9, load_classifier(default, force_cpu=force_cpu))]
+
+
+def bucket_for(mins: float, ensemble: list[tuple[str, float, float, Any]]) -> int:
+    """Return index of the bucket model responsible for horizon `mins`."""
+    for i, (_, lo, hi, _) in enumerate(ensemble):
+        if lo <= mins < hi:
+            return i
+    return 0
+
+
+def predict_proba_ensemble(
+    ensemble: list[tuple[str, float, float, Any]],
+    X: np.ndarray,
+    mins: float,
+    vote: str = "bucket",
+) -> np.ndarray:
+    """Predict P(y=1) for rows of X at horizon `mins` via bucket routing or averaging."""
+    if not ensemble:
+        raise ValueError("Empty ensemble")
+
+    if vote == "bucket" or len(ensemble) == 1:
+        idx = bucket_for(mins, ensemble)
+        _, _, _, model = ensemble[idx]
+        return model.predict_proba(X)[:, 1].astype("float32")
+
+    if vote == "avg":
+        probs = np.stack([m.predict_proba(X)[:, 1] for _, _, _, m in ensemble], axis=0)
+        return probs.mean(axis=0).astype("float32")
+
+    raise ValueError(f"Unknown vote mode: {vote!r}")

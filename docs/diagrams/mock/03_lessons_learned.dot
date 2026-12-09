@@ -1,0 +1,95 @@
+digraph lessons {
+    graph [
+        label="Lessons Learned — From April 2026 Live Losses to Mock System Design"
+        labelloc=t
+        fontname="Helvetica"
+        fontsize=17
+        bgcolor="#1a1a2e"
+        rankdir=LR
+        splines=spline
+        nodesep=0.7
+        ranksep=1.2
+        pad=0.5
+    ]
+    node [fontname="Helvetica" fontsize=11 style=filled shape=box]
+    edge [fontname="Helvetica" fontsize=10]
+
+    /* ── Root cause ────────────────────────────── */
+    live_loss [label="April 2026 Live Run\nNet: −\$15.84\nStarted: \$100.00\nEnded: \$84.16"
+               shape=ellipse fillcolor="#4a1a1a" fontcolor="#ffaaaa" color="#cc4444" fontsize=13]
+
+    /* ── Failure Modes ─────────────────────────── */
+    subgraph cluster_failures {
+        label="Failure Modes (Root Causes)" fontcolor="#ffaaaa" color="#883333" style=dashed fontsize=12
+        node [fillcolor="#3a1a1a" fontcolor="#ffaaaa" color="#cc4444"]
+
+        fm1 [label="BEARISH_YES_below\n131 trades  71.8% win  −\$21.56\nModel gives YES edge on strikes already\nBELOW spot after a dip. Wins often but\nprices are too high — market agrees.\nWin rate sounds great; EV is negative."]
+
+        fm2 [label="Large YES Bets  (\$3+)\n45 trades  62% win  −\$21.74\nKelly sizing on overfit edges.\nHigh stake × slightly wrong probability\n= ruin. No per-trade dollar cap."]
+
+        fm3 [label="No Paper Trading Gate\nWent live immediately with\nno simulated validation.\nNo way to know if model was\ncalibrated on live prices."]
+
+        fm4 [label="5-20% Edge Band\n403 trades  −\$47.00\nSmall edge gets eaten by\nmarket microstructure noise.\nNeed higher confidence floor."]
+
+        fm5 [label="Thin-Offset NO Bets  ★ NEW\nDiscovered 2026-05-16 mock session:\n\$56-offset NO trade entered at 20.6% edge.\nBTC bounced \$30 → model flipped 74%→80% YES.\nSingle candle move made it fully offside."]
+    }
+
+    /* ── Fixes Applied ─────────────────────────── */
+    subgraph cluster_fixes {
+        label="Fixes Applied in Mock System" fontcolor="#88ff88" color="#336633" style=dashed fontsize=12
+        node [fillcolor="#1a3a1a" fontcolor="#88ff88" color="#44cc44"]
+
+        fix1 [label="SKIP_BEARISH_YES_BELOW=1\nBlocks all YES bets where strike ≤ spot.\n(Live service had this DISABLED — the bug.)\nAlso blocked in workspace auto_trader."]
+
+        fix2 [label="MAX_STAKE_DOLLARS=\$5\nMAX_YES_STAKE_DOLLARS=\$2.50\nKelly fraction capped per-trade.\nNo single bet > 5% of bankroll."]
+
+        fix3 [label="48h Paper Trading Gate\nMust run ≥48h, ≥3 settled trades,\nwin≥40%, pnl≥−\$10, yes_edge≥15%,\nno BEARISH_YES_below before live re-enable.\nevaluate_gate.py enforces this."]
+
+        fix4 [label="MIN_EDGE ≥ 20%\nRaised from 5% to 20%.\nHistorical: 20-30% band = +\$37.99 on 62 trades.\n5-20% band = −\$47 on 403 trades."]
+
+        fix5 [label="NO_MIN_OFFSET_USD ≥ \$100  ★ NEW\nNo NO bet within \$100 of spot.\nGolden profile sweet spot is \$100-250 above.\nAdded mid-session after empirical proof."]
+    }
+
+    /* ── Alpha Preserved ───────────────────────── */
+    subgraph cluster_alpha {
+        label="Alpha That Works (Historical)" fontcolor="#88ccff" color="#224466" style=dashed fontsize=12
+        node [fillcolor="#1a2a3a" fontcolor="#88ccff" color="#4488cc"]
+
+        alpha1 [label="BEARISH_NO_above\n\$100-250 above spot, 30-50 min\nbefore settlement, edge 20-25%\n→ 80.6% win, +\$15.98 on 31 trades\n= The Golden Profile ★"]
+
+        alpha2 [label="20-30% Edge Band\n+\$37.99 on 62 trades\nModel is genuinely calibrated here.\nLet the high-confidence bets through."]
+
+        alpha3 [label="Timing Sweet Spot\n30-50 min before settlement:\n78-82% win rate\n<20 min: drops to 50-55%\n>60 min: insufficient data"]
+    }
+
+    /* ── Model ─────────────────────────────────── */
+    subgraph cluster_model {
+        label="Model Reality" fontcolor="#ffcc88" color="#664422" style=dashed fontsize=12
+        node [fillcolor="#2a1a00" fontcolor="#ffcc88" color="#cc8833"]
+
+        mod1 [label="XGBoost 13-feature OB Model\nAUC=0.990  Brier skill=87%\nBut: 97% is a Gaussian-CDF estimator.\nCandle features add <2% signal.\nModel ≈ glorified distance-to-strike function."]
+
+        mod2 [label="Overfit Warning\n268h OB data gap (May 4-16).\nDO NOT RETRAIN until 2026-06-01.\nRollback already done once:\n20-day retrain → avg_ev 5.75%→3.24%."]
+
+        mod3 [label="RSI Bounce Trap\nRSI 18.2 after crash → model\ngives 80-93% YES for below-spot strikes.\nLooks like edge; it's model bias.\nBEARISH_YES_BELOW gate catches this."]
+    }
+
+    /* ── Edges ─────────────────────────────────── */
+    live_loss -> fm1 [label="caused by"]
+    live_loss -> fm2 [label="caused by"]
+    live_loss -> fm3 [label="caused by"]
+    live_loss -> fm4 [label="caused by"]
+
+    fm1 -> fix1 [label="fixed by" color="#44cc44"]
+    fm2 -> fix2 [label="fixed by" color="#44cc44"]
+    fm3 -> fix3 [label="fixed by" color="#44cc44"]
+    fm4 -> fix4 [label="fixed by" color="#44cc44"]
+    fm5 -> fix5 [label="fixed by" color="#44cc44"]
+
+    fix1 -> alpha1 [label="unlocks" style=dashed color="#4488cc"]
+    fix4 -> alpha2 [label="unlocks" style=dashed color="#4488cc"]
+
+    mod1 -> fm1  [label="explains" color="#cc4444" style=dashed]
+    mod3 -> fm1  [label="mechanism" color="#cc4444" style=dashed]
+    mod2 -> fix4 [label="supports" style=dashed color="#cc8833"]
+}

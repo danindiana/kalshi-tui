@@ -1,0 +1,14 @@
+[Unit]
+Description=Kalshi BTC Mock Trader (Isolated Paper Cycle)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/kalshi-tui
+EnvironmentFile=-%h/.config/kalshi-tui/trader.env
+Environment="DRY_RUN=1"
+ExecStart=%h/kalshi-tui/.venv/bin/python -m kalshi_trader.cli mock
+StandardOutput=append:%h/.local/share/kalshi-tui/mock_trader.log
+StandardError=append:%h/.local/share/kalshi-tui/mock_trader.log
+TimeoutStartSec=120

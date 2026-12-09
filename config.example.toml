@@ -1,0 +1,5 @@
+# Copy to ~/.config/kalshi-tui/config.toml (chmod 600)
+# Generate an API key pair in Kalshi -> Settings -> API Keys.
+
+key_id = "YOUR_KALSHI_API_KEY_ID"
+private_key_path = "~/.config/kalshi-tui/private_key.pem"

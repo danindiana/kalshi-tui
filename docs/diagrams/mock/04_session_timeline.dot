@@ -1,0 +1,111 @@
+digraph timeline {
+    graph [
+        label="Session Timeline — 2026-05-16  (First 3 Hours of 48h Gate)"
+        labelloc=t
+        fontname="Helvetica"
+        fontsize=17
+        bgcolor="#1a1a2e"
+        rankdir=LR
+        splines=spline
+        nodesep=0.5
+        ranksep=0.8
+        pad=0.5
+    ]
+    node [fontname="Helvetica" fontsize=10 style=filled shape=box]
+    edge [fontname="Helvetica" fontsize=9 color="#555577"]
+
+    /* ── Time spine ───────────────────────────── */
+    node [shape=plaintext fontcolor="#aaaaaa" fillcolor="#1a1a2e" color="#1a1a2e"]
+    t_start [label="00:11 CDT\nSession Start"]
+    t_0032  [label="00:32 CDT"]
+    t_0100  [label="01:00 CDT"]
+    t_0200  [label="02:00 CDT\nSettlement"]
+    t_0225  [label="02:25 CDT"]
+    t_0300  [label="03:00 CDT\nSettlement"]
+    t_0315  [label="03:15 CDT\n(now)"]
+
+    t_start -> t_0032 -> t_0100 -> t_0200 -> t_0225 -> t_0300 -> t_0315 [style=invis]
+
+    /* ── BTC Price Track ──────────────────────── */
+    subgraph cluster_btc {
+        label="BTC Spot Price" fontcolor="#ffcc88" color="#664422" style=dashed fontsize=12
+
+        node [fillcolor="#2a1a00" fontcolor="#ffcc88" color="#cc8833"]
+
+        btc_start [label="~\$78,900-79,000\nSteady early"]
+        btc_drop1 [label="\$78,962→\$78,713\nRSI 47→29.9\nGradual slide"]
+        btc_crash [label="\$78,225\nRSI=18.2\nvol=\$89\nCrash"]
+        btc_bounce [label="\$78,344→\$78,472\nRSI 43→52\nBounce"]
+        btc_settle [label="\$78,376\nSettled < \$78,400\nNO wins!"]
+        btc_now    [label="\$78,395\nRSI=50.1\nvol=\$15\nFlat"]
+    }
+
+    /* ── Events ───────────────────────────────── */
+    subgraph cluster_events {
+        label="Key Events" fontcolor="#e0e0e0" color="#444466" style=dashed fontsize=12
+
+        ev_init [label="System initialized\nmock_trader.db created\nBalance: \$100.00\n48h gate clock starts"
+                 fillcolor="#1a3a1a" fontcolor="#88ff88" color="#44cc44"]
+
+        ev_trade1 [label="TRADE 1 PLACED\nYES \$79,000 @ 34¢\n7 contracts, \$2.38\nEdge: +27.1%\n(BULLISH_YES_above)"
+                   fillcolor="#1a2a3a" fontcolor="#88ccff" color="#4488cc"]
+
+        ev_retrain [label="⚠ Retrain Attempt\n20-day window\navg_ev: 5.75%→3.24%\nROLLBACK done\nBackup preserved"
+                    fillcolor="#3a2a1a" fontcolor="#ffcc88" color="#cc8833"]
+
+        ev_settle1 [label="SETTLE 1: LOSS\nYES \$79,000 → NO\nBTC < \$79,000\npnl = −\$2.38\nBalance: \$97.62"
+                    fillcolor="#3a1a1a" fontcolor="#ffaaaa" color="#cc4444"]
+
+        ev_macd_block [label="MACD Block fires\nMACD_hist = −9.24\nDowntrend active\nYES bets suppressed\n→ 0 raw edges"]
+
+        ev_rsi_trap  [label="RSI Bounce Trap\nRSI=18.2 after crash\nModel: 80-93% YES\nfor below-spot strikes\nBEARISH_YES gate saves us"]
+
+        ev_trade2 [label="TRADE 2 PLACED\nNO \$78,400 @ 53¢\n9 contracts, \$4.77\nEdge: +20.6%\n(BEARISH_NO_above\noffset: +\$56 ← thin!)"
+                   fillcolor="#1a2a3a" fontcolor="#88ccff" color="#4488cc"]
+
+        ev_offside [label="Trade goes offside\nBTC bounces to \$78,472\nOur NO is −\$40 OTM\nModel flips to 80% YES\nLooks like a loss..."]
+
+        ev_settle2 [label="SETTLE 2: WIN! 🎉\nNO \$78,400 → NO\nBTC dipped below \$78,400\nat settlement\npnl = +\$4.23\nBalance: \$101.85"
+                    fillcolor="#1a4a1a" fontcolor="#88ff88" color="#44cc44"]
+
+        ev_gate_added [label="★ Gate Added\nNO_MIN_OFFSET_USD=100\n\$56-offset too thin:\nbounce crossed strike\ninstantly → future NO bets\nneed \$100+ buffer"
+                       fillcolor="#1a2a3a" fontcolor="#88ccff" color="#4488cc"]
+
+        ev_now [label="System running\nautonomously\nTimer active\nBalance: \$101.85\n0 edges in calm market"
+                fillcolor="#1a3a1a" fontcolor="#88ff88" color="#44cc44"]
+    }
+
+    /* ── Balance track ───────────────────────── */
+    subgraph cluster_balance {
+        label="Virtual Balance" fontcolor="#88ff88" color="#336633" style=dashed fontsize=12
+        node [shape=ellipse fontsize=10]
+
+        b100  [label="\$100.00\nStart" fillcolor="#1a3a1a" fontcolor="#88ff88" color="#44cc44"]
+        b9762 [label="\$97.62\n−\$2.38" fillcolor="#3a1a1a" fontcolor="#ffaaaa" color="#cc4444"]
+        b9285 [label="\$92.85\n−\$4.77 deployed" fillcolor="#2a2a1a" fontcolor="#ffcc88" color="#cc8833"]
+        b10185 [label="\$101.85\n+\$1.85 net" fillcolor="#1a4a1a" fontcolor="#88ff88" color="#44cc44"]
+    }
+
+    /* ── Layout alignment (invisible) ──────────── */
+    { rank=same t_start ev_init b100 btc_start }
+    { rank=same t_0032 ev_trade1 }
+    { rank=same t_0100 ev_retrain }
+    { rank=same t_0200 ev_settle1 b9762 btc_drop1 }
+    { rank=same t_0225 ev_trade2 b9285 btc_crash }
+    { rank=same t_0300 ev_settle2 btc_settle }
+    { rank=same t_0315 ev_now b10185 btc_now }
+
+    /* ── Causal arrows ───────────────────────── */
+    ev_init   -> ev_trade1 [color="#4488cc"]
+    ev_trade1 -> ev_retrain [color="#cc8833" style=dashed label="parallel\nactivity"]
+    ev_retrain -> ev_settle1 [color="#cc4444"]
+    ev_settle1 -> ev_macd_block [color="#cc8833"]
+    ev_macd_block -> ev_rsi_trap [color="#cc8833"]
+    ev_rsi_trap -> ev_trade2 [color="#4488cc" label="BTC bounced\nfrom RSI 18.2"]
+    ev_trade2 -> ev_offside [color="#cc4444"]
+    ev_offside -> ev_settle2 [color="#44cc44" label="BTC dipped\nback at 03:00"]
+    ev_settle2 -> ev_gate_added [color="#4488cc"]
+    ev_gate_added -> ev_now [color="#44cc44"]
+
+    b100 -> b9762 -> b9285 -> b10185 [color="#44cc44"]
+}

@@ -58,6 +58,7 @@ pub struct StatusData {
     pub log_lines: Vec<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct PerfSideRow {
     pub side: String,           // "YES" | "NO"
@@ -89,6 +90,7 @@ pub struct RunRow {
     pub dry_run: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TradeRow {
     pub placed_at: String,

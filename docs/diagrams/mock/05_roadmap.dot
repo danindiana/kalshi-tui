@@ -1,0 +1,104 @@
+digraph roadmap {
+    graph [
+        label="Roadmap — Mock → Gate → Live → Infinite Money Glitch"
+        labelloc=t
+        fontname="Helvetica"
+        fontsize=18
+        bgcolor="#1a1a2e"
+        rankdir=TB
+        splines=spline
+        nodesep=0.8
+        ranksep=0.9
+        pad=0.6
+    ]
+    node [fontname="Helvetica" fontsize=11 style=filled shape=box]
+    edge [fontname="Helvetica" fontsize=10]
+
+    /* ── Phase 0: Complete ──────────────────────── */
+    subgraph cluster_p0 {
+        label="Phase 0 — COMPLETE: April 2026 Live Run + Audit" fontcolor="#888888"
+        color="#333333" style=filled fillcolor="#111122" fontsize=12
+
+        node [fillcolor="#2a2a2a" fontcolor="#888888" color="#444444"]
+
+        p0a [label="Built XGBoost classifier\n13-feature OB model\nAUC=0.990"]
+        p0b [label="Ran live for 30 days\nMade 600+ trades\nNet: −\$15.84"]
+        p0c [label="Full trade audit\nFound 2 failure modes:\nBEARISH_YES_below + large YES"]
+        p0d [label="Identified golden profile:\nBEARISH_NO_above\n\$100-250 offset, 80.6% win"]
+        p0a -> p0b -> p0c -> p0d [color="#444444"]
+    }
+
+    /* ── Phase 1: Active ────────────────────────── */
+    subgraph cluster_p1 {
+        label="Phase 1 — ACTIVE: 48h Mock Validation  (Started 2026-05-16 00:11 CDT)" fontcolor="#88ccff"
+        color="#224466" style=filled fillcolor="#0d1b2a" fontsize=12
+
+        node [fillcolor="#1a3a5c" fontcolor="#88ccff" color="#4488cc"]
+
+        p1a [label="Mock system built\nmock_trader.py + systemd timer\nSeparate DB + virtual account"]
+        p1b [label="Gate pipeline hardened\n5 gates in apply_mock_gates()\n+ 5 workspace gates\n= 10 total filter layers"]
+        p1c [label="Diagnostics built\nedge_diagnostics.py\nmock_report.py\nevaluate_gate.py"]
+        p1d [label="Running autonomously\nTimer fires :05,:15,:25,:35,:45,:55\nOB collector capturing data"]
+        p1e [label="★ 2 trades settled\nYES −\$2.38  NO +\$4.23\nNet: +\$1.85  Balance: \$101.85\n50% win rate"]
+
+        p1a -> p1b -> p1c -> p1d -> p1e [color="#4488cc"]
+    }
+
+    /* ── Gate Check (milestone) ─────────────────── */
+    gate_check [label="evaluate_gate.py\n≥ 48h  ≥ 3 settled  win ≥ 40%\npnl ≥ −\$10  yes_edge ≥ 15%\nno BEARISH_YES_below\n\nGate opens: 2026-05-18 00:11 CDT\n(45.1 hours remaining)"
+                shape=diamond fillcolor="#1a1a4a" fontcolor="#ffaaaa" color="#cc4444" fontsize=12]
+
+    /* ── Phase 2: Pending Gate PASS ─────────────── */
+    subgraph cluster_p2 {
+        label="Phase 2 — PENDING: Live Re-enable (after gate PASS)" fontcolor="#88ff88"
+        color="#336633" style=dashed fontsize=12
+
+        node [fillcolor="#1a3a1a" fontcolor="#88ff88" color="#44cc44"]
+
+        p2a [label="Re-enable DRY_RUN=0\non kalshi-auto-trader.service\nSame gates as mock (production-proven)"]
+        p2b [label="Monitor live P&L\nmock_report.py → live report\nSame calibration_by_direction view"]
+        p2c [label="Enforce all gates in\nworkspace auto_trader.py\nSKIP_BEARISH_YES_BELOW=1 (critical!)"]
+    }
+
+    /* ── Phase 3: Model Improvement ─────────────── */
+    subgraph cluster_p3 {
+        label="Phase 3 — SCHEDULED: Model Improvement (2026-06-01+)" fontcolor="#ffcc88"
+        color="#664422" style=dashed fontsize=12
+
+        node [fillcolor="#2a1a00" fontcolor="#ffcc88" color="#cc8833"]
+
+        p3a [label="OB collector accumulates\n14+ days of fresh data\n(gap ended 2026-05-16)\nRetrain window: 2026-06-01"]
+        p3b [label="Retrain with fresh OB data\nauto_retrain.py with gate:\n14-day OB coverage required\nWeekly Sunday 03:00 CDT"]
+        p3c [label="Add Kalshi market price\nas direct feature\n(calibration ceiling research\n2026-04-16: biggest remaining gap)"]
+        p3d [label="Evaluate: does new model\npreserve golden profile edge?\nCompare: avg_ev, Brier, AUC\nRollback if avg_ev < 4.5%"]
+    }
+
+    /* ── Phase 4: Alpha Expansion ───────────────── */
+    subgraph cluster_p4 {
+        label="Phase 4 — FUTURE: Alpha Expansion" fontcolor="#ff88ff"
+        color="#442244" style=dashed fontsize=12
+
+        node [fillcolor="#2a1a2a" fontcolor="#ff88ff" color="#aa44cc"]
+
+        p4a [label="Multi-direction alpha:\nBULLISH_YES_above refinement\n(currently 0/1 on mock, 62% live)\nNeeds better YES edge calibration"]
+        p4b [label="Hour-of-day gating\nBest UTC: 20, 23, 2\nWorst UTC: 3, 10, 6\n(need ≥100 samples to trust)"]
+        p4c [label="Settlement timing gate\nStrict 30-50 min window\nCurrently: 10-90 min allowed"]
+        p4d [label="Infinite Money Glitch\n→ ∞"]
+    }
+
+    /* ── Connections ────────────────────────────── */
+    p0d -> p1a [label="informed design" color="#888888"]
+    p1e -> gate_check [label="feeds" color="#4488cc"]
+    gate_check -> p2a [label="PASS" color="#44cc44"]
+    gate_check -> p1d [label="FAIL → keep running" color="#cc4444" style=dashed]
+    p2c -> p3a [label="parallel" style=dashed color="#cc8833"]
+    p3d -> p4a [color="#aa44cc"]
+    p2b -> p4a [color="#aa44cc" style=dashed]
+    p4a -> p4b -> p4c -> p4d [color="#aa44cc"]
+
+    /* ── Current indicators ─────────────────────── */
+    now_marker [label="◄ YOU ARE HERE\n2026-05-16 03:15 CDT\nBalance: \$101.85 (+1.8%)\n45.1h until gate opens"
+                shape=note fillcolor="#1a4a2a" fontcolor="#88ff88" color="#44cc44" fontsize=12]
+
+    p1e -> now_marker [style=invis]
+}

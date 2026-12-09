@@ -1,0 +1,18 @@
+[Unit]
+Description=Kalshi BTC Asyncio Trading Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+WorkingDirectory=%h/kalshi-tui
+EnvironmentFile=-%h/.config/kalshi-tui/trader.env
+ExecStart=%h/kalshi-tui/.venv/bin/python -m kalshi_trader.cli daemon
+Restart=on-failure
+RestartSec=15
+WatchdogSec=180
+StandardOutput=append:%h/.local/share/kalshi-tui/daemon.log
+StandardError=append:%h/.local/share/kalshi-tui/daemon.log
+
+[Install]
+WantedBy=default.target

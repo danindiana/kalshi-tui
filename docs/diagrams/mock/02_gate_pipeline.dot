@@ -1,0 +1,111 @@
+digraph gate_pipeline {
+    graph [
+        label="Trading Gate Pipeline — Every Opportunity Goes Through This Funnel"
+        labelloc=t
+        fontname="Helvetica"
+        fontsize=17
+        bgcolor="#1a1a2e"
+        rankdir=TB
+        splines=spline
+        nodesep=0.6
+        ranksep=0.65
+        pad=0.5
+    ]
+    node [fontname="Helvetica" fontsize=11 style=filled shape=box]
+    edge [fontname="Helvetica" fontsize=10]
+
+    /* ── Entry ─────────────────────────────────── */
+    start [label="Classifier Opportunities\n(all 188 KXBTCD strikes evaluated)" shape=ellipse
+           fillcolor="#2d5e2d" fontcolor="#e0e0e0" color="#66bb66"]
+
+    /* ── Workspace Gates (auto_trader.py) ─────── */
+    subgraph cluster_workspace_gates {
+        label="Workspace Gates  (auto_trader.py  —  applied before mock even sees opps)" fontsize=12
+        fontcolor="#ffcc88" color="#664422" style=dashed
+
+        g_cutoff [label="CUTOFF_MINUTES=10\nSkip markets with < 10 min to settle\n(fires at :55 always see next window)"
+                  fillcolor="#3a2800" fontcolor="#ffcc88" color="#cc8833"]
+
+        g_min_edge [label="MIN_EDGE ≥ 20%\n(env: MIN_EDGE=0.20)\nmodel_prob − market_price < 20% → drop"
+                    fillcolor="#3a2800" fontcolor="#ffcc88" color="#cc8833"]
+
+        g_prox_buf [label="NO_PROXIMITY_BUFFER=0\n(was 200 — blocked valid NO bets\nwhen spot $8 below strike)\nNow disabled"
+                    fillcolor="#3a2800" fontcolor="#ffcc88" color="#cc8833"]
+
+        g_trend [label="DEFENSIVE TREND GATE\nMACD_hist < −50 → suppress YES\nMACD_hist > +50 → suppress NO\n(threshold=50, env override)"
+                 fillcolor="#3a2800" fontcolor="#ffcc88" color="#cc8833"]
+
+        g_ob_imbal [label="OB IMBALANCE GATE\nyes_imbalance < 35% → suppress YES\nyes_imbalance > 65% → suppress NO\nFails OPEN on API error / thin book"
+                    fillcolor="#3a2800" fontcolor="#ffcc88" color="#cc8833"]
+    }
+
+    /* ── Mock Gates (mock_trader.py) ──────────── */
+    subgraph cluster_mock_gates {
+        label="Mock Gates  (mock_trader.py  —  additional layer over workspace)" fontsize=12
+        fontcolor="#88ccff" color="#224466" style=dashed
+
+        g_bearish_yes [label="Gate 1a: SKIP_BEARISH_YES_BELOW\nYES bet where strike ≤ spot price\n→ BLOCK  (131 trades, −\$21.56 historically)\nModel over-predicts bounce on dips"
+                       fillcolor="#2d1a3a" fontcolor="#ff88ff" color="#aa44cc"]
+
+        g_bullish_no  [label="Gate 1b: SKIP_BULLISH_NO_BELOW\nNO bet where strike ≤ spot price\n→ BLOCK  (calibration artifact:\nmodel gives 50%+ edge at \$82 below spot)"
+                       fillcolor="#2d1a3a" fontcolor="#ff88ff" color="#aa44cc"]
+
+        g_no_offset   [label="Gate 1c: NO_MIN_OFFSET_USD ≥ \$100  ★ NEW\nNO bet where strike − spot < \$100\n→ BLOCK  (\$56-offset trade: BTC bounced\n\$30 → model flipped 74%→80% YES instantly)"
+                       fillcolor="#1a2d3a" fontcolor="#88ccff" color="#4488cc"]
+
+        g_yes_edge    [label="Gate 2: YES_MIN_EDGE ≥ 20%\n(same as workspace MIN_EDGE but\nconfirmed in mock layer as double-check)"
+                       fillcolor="#2d1a3a" fontcolor="#ff88ff" color="#aa44cc"]
+    }
+
+    /* ── Sizing ─────────────────────────────────── */
+    sizing [label="size_trade()\nKelly fraction × edge\nCapped:\n  MAX_STAKE_DOLLARS = \$5\n  MAX_YES_STAKE_DOLLARS = \$2.50\n  MAX_RUN_DOLLARS = \$20\n  MAX_STAKE_PCT = 12% of balance"
+            fillcolor="#1a3a1a" fontcolor="#88ff88" color="#44cc44"]
+
+    /* ── Drawdown halt ───────────────────────────── */
+    drawdown [label="DRAWDOWN_HALT = 40%\nBalance < \$60 → halt all trading\n(protects against cascading losses)"
+              fillcolor="#3a1a1a" fontcolor="#ffaaaa" color="#cc4444"]
+
+    /* ── Outcomes ─────────────────────────────────── */
+    trade_placed [label="MOCK TRADE PLACED\nInsert mock_trades row\nDebit virtual_account\nLog yes_calibration_log"
+                  shape=ellipse fillcolor="#1a4a1a" fontcolor="#88ff88" color="#44cc44"]
+
+    skipped [label="SKIPPED\nLogged with skip_reason\nyes_calibration_log (skipped=1)\nData accumulates for analysis"
+             shape=ellipse fillcolor="#3a2a1a" fontcolor="#ffcc88" color="#cc8833"]
+
+    settled [label="SETTLEMENT SYNC\n(end of every run)\nKalshi /portfolio/settlements\nUpdate mock_trades: result + pnl\nCredit virtual_account on WIN"
+             shape=ellipse fillcolor="#1a3a4a" fontcolor="#88ccff" color="#4488cc"]
+
+    /* ── Flow ─────────────────────────────────────── */
+    start -> g_cutoff
+    g_cutoff -> g_min_edge [label="≥ 10 min" color="#66bb66"]
+    g_cutoff -> skipped    [label="< 10 min\nno_open_markets" color="#cc4444"]
+
+    g_min_edge -> g_prox_buf [label="edge ≥ 20%" color="#66bb66"]
+    g_min_edge -> skipped    [label="edge < 20%" color="#cc4444"]
+
+    g_prox_buf -> g_trend [label="(pass-through, buffer=0)" color="#66bb66"]
+
+    g_trend -> g_ob_imbal [label="trend OK" color="#66bb66"]
+    g_trend -> skipped    [label="trend blocks\nthis side" color="#cc4444"]
+
+    g_ob_imbal -> g_bearish_yes [label="OB OK\n(or fails open)" color="#66bb66"]
+    g_ob_imbal -> skipped       [label="OB imbalance\nopposes side" color="#cc4444"]
+
+    g_bearish_yes -> g_bullish_no  [label="not bearish YES" color="#66bb66"]
+    g_bearish_yes -> skipped       [label="YES, strike ≤ spot" color="#cc4444"]
+
+    g_bullish_no  -> g_no_offset   [label="not bullish NO" color="#66bb66"]
+    g_bullish_no  -> skipped       [label="NO, strike ≤ spot" color="#cc4444"]
+
+    g_no_offset   -> g_yes_edge    [label="offset ≥ \$100\n(or YES bet)" color="#66bb66"]
+    g_no_offset   -> skipped       [label="NO, offset < \$100" color="#cc4444"]
+
+    g_yes_edge    -> drawdown      [label="passes all gates" color="#66bb66"]
+    g_yes_edge    -> skipped       [label="YES edge < 20%" color="#cc4444"]
+
+    drawdown    -> sizing       [label="balance > \$60" color="#66bb66"]
+    drawdown    -> skipped      [label="drawdown halt" color="#cc4444"]
+
+    sizing      -> trade_placed
+    trade_placed -> settled [label="next run\nsettlement sync" style=dashed]
+}

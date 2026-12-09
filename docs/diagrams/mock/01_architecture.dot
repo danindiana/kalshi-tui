@@ -1,0 +1,115 @@
+digraph architecture {
+    graph [
+        label="Kalshi Mock Trading System — Architecture\n2026-05-16"
+        labelloc=t
+        fontname="Helvetica"
+        fontsize=18
+        bgcolor="#1a1a2e"
+        rankdir=TB
+        splines=spline
+        nodesep=0.7
+        ranksep=0.9
+        pad=0.5
+    ]
+    node [fontname="Helvetica" fontsize=11 style=filled shape=box]
+    edge [fontname="Helvetica" fontsize=10 color="#aaaaaa"]
+
+    /* ── External ────────────────────────────────── */
+    subgraph cluster_external {
+        label="Kalshi API" fontcolor="#e0e0e0" fontsize=13
+        color="#444466" style=dashed
+        node [fillcolor="#2d2d5e" fontcolor="#e0e0e0" color="#6666bb"]
+        kalshi_markets [label="Markets API\n/markets/KXBTCD-*"]
+        kalshi_settle  [label="Settlements API\n/portfolio/settlements"]
+        kalshi_ob      [label="Order Book API\n(real-time L1)"]
+    }
+
+    /* ── Data Sources ─────────────────────────────── */
+    subgraph cluster_datasrc {
+        label="Data Sources" fontcolor="#e0e0e0" fontsize=13
+        color="#446644" style=dashed
+        node [fillcolor="#2d5e2d" fontcolor="#e0e0e0" color="#66bb66"]
+        gemini_ws   [label="Gemini WebSocket\nBTC/USD 1-min candles"]
+        ob_sqlite   [label="OB SQLite\n~/.local/share/kalshi-tui/\norderbook.db"]
+    }
+
+    /* ── Workspace Scripts (shared with live) ─────── */
+    subgraph cluster_workspace {
+        label="Workspace: ~/programs/gemini_trader/  (shared with live trader — READ ONLY)" fontcolor="#e0e0e0" fontsize=12
+        color="#664444" style=dashed
+        node [fillcolor="#5e2d2d" fontcolor="#e0e0e0" color="#bb6666"]
+        live_candles  [label="live_candles.py\nFetch + cache BTC candles"]
+        ob_features   [label="orderbook_features.py\nob_features_at(ts)\nimbalance_allows_bet()"]
+        auto_trader   [label="auto_trader.py\nget_next_settlement()\nrun_classifier()\nKalshiSigner"]
+        clf_model     [label="classifier_model.pkl\nXGBoost 13-feature OB\nAUC=0.990  Brier=87%\ntrained 2026-05-02"]
+        ob_collector  [label="kalshi-ob-collector.service\n(systemd, Restart=always)\nFills orderbook.db"]
+    }
+
+    /* ── Mock Trader Core ─────────────────────────── */
+    subgraph cluster_mock {
+        label="Mock Trader  (session folder)" fontcolor="#e0e0e0" fontsize=13
+        color="#446688" style=filled fillcolor="#0d1b2a"
+        node [fillcolor="#1a3a5c" fontcolor="#e0e0e0" color="#4488cc"]
+        mock_trader  [label="mock_trader.py\nrun_mock() — single invocation\nDRY_RUN forced True" shape=ellipse]
+        apply_gates  [label="apply_mock_gates()\nGate 1a: SKIP_BEARISH_YES_BELOW\nGate 1b: SKIP_BULLISH_NO_BELOW\nGate 1c: NO_MIN_OFFSET_USD≥100\nGate 2:  YES_MIN_EDGE≥20%"]
+        size_trade   [label="size_trade()\nKelly fraction\ncapped at MAX_STAKE_DOLLARS=$5"]
+        mock_db      [label="mock_trader.db\n(SQLite, separate from live)\nmock_runs | mock_trades\nyes_calibration_log\nmock_virtual_account" shape=cylinder fillcolor="#0d2a1a" color="#44cc88"]
+    }
+
+    /* ── Reporting + Control ──────────────────────── */
+    subgraph cluster_reporting {
+        label="Reporting & Gate Control" fontcolor="#e0e0e0" fontsize=13
+        color="#666644" style=dashed
+        node [fillcolor="#3a3a1a" fontcolor="#e0e0e0" color="#aaaa44"]
+        mock_report    [label="mock_report.py\nP&L by side + direction\nCalibration diagnosis\nOB imbalance history"]
+        edge_diag      [label="edge_diagnostics.py\nFull 188-strike landscape\nMACD / direction gate flags\nGolden profile scan\n--json for piping"]
+        eval_gate      [label="evaluate_gate.py\n48h PASS/FAIL verdict\n≥3 settled, win≥40%\nno BEARISH_YES_below\npnl≥-$10, yes_edge≥15%"]
+    }
+
+    /* ── Systemd ──────────────────────────────────── */
+    subgraph cluster_systemd {
+        label="systemd" fontcolor="#e0e0e0" fontsize=13
+        color="#444444" style=dashed
+        node [fillcolor="#2a2a2a" fontcolor="#e0e0e0" color="#888888"]
+        timer   [label="kalshi-mock-trader.timer\nfires :05,:15,:25,:35,:45,:55\n(offset from live :00,:10,...)"]
+        service [label="kalshi-mock-trader.service\nENV: DRY_RUN=1\nSKIP_BEARISH_YES_BELOW=1\nNO_MIN_OFFSET_USD=100\nMIN_EDGE=0.20\nCUDA LD_LIBRARY_PATH"]
+    }
+
+    /* ── Live Trader (reference) ──────────────────── */
+    subgraph cluster_live {
+        label="Live Trader (DISABLED — DRY_RUN=0 pending gate)" fontcolor="#ffaaaa" fontsize=11
+        color="#883333" style=dashed
+        node [fillcolor="#3a1a1a" fontcolor="#ffaaaa" color="#cc4444"]
+        live_service [label="kalshi-auto-trader.service\nfires :00,:10,:20,:30,:40,:50\nDRY_RUN=0 — LIVE MONEY\n⚠ DISABLED until gate PASS"]
+        live_db      [label="auto_trader.db\n(never touched by mock)" shape=cylinder fillcolor="#2a1010" color="#cc4444"]
+    }
+
+    /* ── Edges ────────────────────────────────────── */
+    timer       -> service      [label="triggers"]
+    service     -> mock_trader  [label="exec"]
+
+    gemini_ws   -> live_candles
+    kalshi_ob   -> ob_collector -> ob_sqlite
+    ob_sqlite   -> ob_features
+
+    live_candles -> auto_trader
+    ob_features  -> auto_trader
+    clf_model    -> auto_trader  [label="loads"]
+    kalshi_markets -> auto_trader [label="get_next_settlement()"]
+
+    auto_trader  -> mock_trader  [label="import: run_classifier()\nopportunities list"]
+    mock_trader  -> apply_gates
+    apply_gates  -> size_trade   [label="passed opps"]
+    size_trade   -> mock_db      [label="insert mock_trade\ndebit virtual account"]
+
+    kalshi_settle -> mock_trader [label="sync_settlements()\ncredit on win"]
+    mock_trader   -> mock_db     [label="log_run()\nlog_yes_calibration()"]
+
+    mock_db -> mock_report
+    mock_db -> eval_gate
+    mock_db -> edge_diag [style=invis]
+
+    eval_gate -> live_service [label="PASS → re-enable\nDRY_RUN=0" color="#ff6666" style=dashed fontcolor="#ff6666"]
+
+    live_service -> live_db [color="#883333" style=dashed]
+}

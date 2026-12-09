@@ -17,6 +17,7 @@ pub struct ModelOutput {
     pub opportunities: Vec<Opportunity>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct Indicators {
     pub rsi: f64,
@@ -67,8 +68,7 @@ impl ModelOutput {
             .min_by(|a, b| {
                 (a.strike - self.current_price)
                     .abs()
-                    .partial_cmp(&(b.strike - self.current_price).abs())
-                    .unwrap()
+                    .total_cmp(&(b.strike - self.current_price).abs())
             })?;
         Some(closest.market_yes > 0.50)
     }
@@ -88,6 +88,58 @@ impl ModelOutput {
     pub fn best_opportunity(&self) -> Option<&Opportunity> {
         self.opportunities
             .iter()
-            .max_by(|a, b| a.edge.abs().partial_cmp(&b.edge.abs()).unwrap())
+            .max_by(|a, b| a.edge.abs().total_cmp(&b.edge.abs()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_output(side: &str, market_yes: f64) -> ModelOutput {
+        ModelOutput {
+            timestamp: "2026-06-02T12:00:00".into(),
+            current_price: 85000.0,
+            model_prediction: 85000.0,
+            mae_current: 0.0,
+            mins_to_expiry: 35.0,
+            indicators: Indicators {
+                rsi: 54.0,
+                volatility: 42.0,
+                momentum: 120.0,
+            },
+            opportunities: vec![Opportunity {
+                strike: 85250.0,
+                market_yes,
+                model_prob: 0.72,
+                edge: 0.14,
+                stake_pct: 0.05,
+                side: side.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn consensus_detects_strong_buy_sell_and_divergence() {
+        assert_eq!(sample_output("YES", 0.60).consensus(), ConsensusSignal::StrongBuy);
+        assert_eq!(sample_output("NO", 0.40).consensus(), ConsensusSignal::StrongSell);
+        assert_eq!(sample_output("YES", 0.40).consensus(), ConsensusSignal::Divergence);
+    }
+
+    #[test]
+    fn deserializes_predict_json_shape() {
+        let raw = r#"{
+            "timestamp": "2026-06-02T12:00:00",
+            "current_price": 85000.0,
+            "model_prediction": 85000.0,
+            "mae_current": 0.0,
+            "mins_to_expiry": 30.0,
+            "model_type": "classifier",
+            "indicators": {"rsi": 50.0, "volatility": 25.0, "momentum": 10.0},
+            "opportunities": []
+        }"#;
+        let parsed: ModelOutput = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.consensus(), ConsensusSignal::Unknown);
+        assert!(parsed.best_opportunity().is_none());
     }
 }

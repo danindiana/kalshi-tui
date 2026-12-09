@@ -1,25 +1,50 @@
-/target
-*.swp
-*.pem
-*.p12
-.env
-.env.*
-!.env.example
-config.toml
-/out
-/dist
+# Rust build outputs
+/target/
+**/*.rs.bk
 
-# Python
+# Python bytecode & packaging
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
 
-# Model binaries (large; not tracked in git)
-time_series/*.pkl
-time_series/*.keras
-time_series/scaler_*.pkl
+# Secrets & local configuration (NEVER commit)
+.env
+.env.local
+config.toml
+*.pem
+*.key
+id_rsa*
 
-# Local databases (sensitive trade data)
+# Runtime state, logs & SQLite databases
 *.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+hwm.json
+streak.json
 
-# SHA checksum files (generated artifacts)
-SHA256SUMS
+# Trained ML model weights & raw datasets (train locally)
+*.pkl
+*.joblib
+*.keras
+*.h5
+*.onnx
+*.csv
+*.parquet
+
+# Editor & OS files
+.DS_Store
+*.swp
+.vscode/
+.idea/
+.claude/
+graphify-out/

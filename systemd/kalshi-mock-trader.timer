@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Kalshi BTC Mock Trader every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=false
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

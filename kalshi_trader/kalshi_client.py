@@ -1,0 +1,184 @@
+"""
+kalshi_client.py — Kalshi v2 market discovery, parsing, and portfolio snapshot helpers.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+import pandas as pd
+import requests
+
+from .config import KALSHI_BASE
+
+
+def event_ticker_of(market_ticker: str) -> str:
+    """KXBTCD-26APR1504-T74099.99 -> KXBTCD-26APR1504 (settlement-level key)."""
+    return market_ticker.rsplit("-T", 1)[0] if "-T" in market_ticker else market_ticker
+
+
+def get_crypto_markets(
+    series_ticker: str = "KXBTCD",
+    limit: int = 200,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Fetch open crypto markets from the public Kalshi REST endpoint."""
+    url = f"{KALSHI_BASE}/markets?status=open&series_ticker={series_ticker}&limit={limit}"
+    try:
+        response = requests.get(url, timeout=timeout)
+        response.raise_for_status()
+        return response.json().get("markets", [])
+    except Exception as exc:
+        print(f"[WARN] Error fetching Kalshi markets: {exc}")
+        return []
+
+
+def analyze_sentiment(series_ticker: str = "KXBTCD") -> pd.DataFrame | None:
+    """Return a strike-sorted DataFrame of open YES/NO ask prices and 24h volume."""
+    markets = get_crypto_markets(series_ticker)
+    if not markets:
+        return None
+
+    rows = []
+    for m in markets:
+        try:
+            rows.append(
+                {
+                    "ticker": m.get("ticker"),
+                    "strike": float(m.get("floor_strike", 0) or 0),
+                    "yes_price": float(m.get("yes_ask_dollars", 0) or 0),
+                    "no_price": float(m.get("no_ask_dollars", 0) or 0),
+                    "volume_24h": float(m.get("volume_24h_fp", 0) or 0),
+                    "title": m.get("title"),
+                }
+            )
+        except (ValueError, TypeError):
+            continue
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values("strike").reset_index(drop=True)
+    return df
+
+
+def parse_next_settlement(
+    raw_markets: list[dict[str, Any]],
+    *,
+    cutoff_minutes: float = 10.0,
+    max_window_minutes: float = 90.0,
+    now_utc: datetime | None = None,
+) -> tuple[datetime | None, float, list[dict[str, Any]]]:
+    """
+    Group raw Kalshi market dicts by close_time and return the nearest tradeable
+    window in (cutoff_minutes, max_window_minutes].
+
+    Returns (settlement_utc, mins_to_settlement, sorted_markets).
+    """
+    by_close: dict[datetime, list[dict[str, Any]]] = defaultdict(list)
+    now = now_utc or datetime.now(timezone.utc)
+
+    for m in raw_markets:
+        ct_str = m.get("close_time")
+        if not ct_str:
+            continue
+        try:
+            ct = datetime.fromisoformat(str(ct_str).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        mins_away = (ct - now).total_seconds() / 60.0
+        if cutoff_minutes < mins_away <= max_window_minutes:
+            try:
+                by_close[ct].append(
+                    {
+                        "ticker": m["ticker"],
+                        "strike": float(m.get("floor_strike", 0)),
+                        "yes_price": float(m.get("yes_ask_dollars", 0) or 0),
+                        "no_price": float(m.get("no_ask_dollars", 0) or 0),
+                        "close_time": ct,
+                    }
+                )
+            except (ValueError, TypeError, KeyError):
+                continue
+
+    if not by_close:
+        return None, 0.0, []
+
+    next_close = min(by_close.keys())
+    mins_to = (next_close - now).total_seconds() / 60.0
+    markets = sorted(by_close[next_close], key=lambda x: x["strike"])
+    return next_close, mins_to, markets
+
+
+def get_next_settlement(
+    signer,
+    *,
+    cutoff_minutes: float = 10.0,
+    max_window_minutes: float = 90.0,
+    series_ticker: str = "KXBTCD",
+) -> tuple[datetime | None, float, list[dict[str, Any]]]:
+    """Authenticated fetch + parse of the nearest upcoming settlement window."""
+    url = f"{KALSHI_BASE}/markets?status=open&series_ticker={series_ticker}&limit=200"
+    r = signer.get(url)
+    r.raise_for_status()
+    return parse_next_settlement(
+        r.json().get("markets", []),
+        cutoff_minutes=cutoff_minutes,
+        max_window_minutes=max_window_minutes,
+    )
+
+
+@dataclass(frozen=True)
+class PositionsSnapshot:
+    """Single-request snapshot of open positions and per-event cost basis."""
+
+    total_open_cost: float
+    market_positions: dict[str, int]
+    cost_by_event: dict[str, float]
+
+
+def fetch_positions_snapshot(signer) -> PositionsSnapshot:
+    """
+    Fetch /portfolio/positions ONCE and extract total cost, per-market signed
+    positions (+YES / -NO), and per-event dollar cost.
+    """
+    try:
+        r = signer.get(f"{KALSHI_BASE}/portfolio/positions")
+        r.raise_for_status()
+        payload = r.json()
+    except Exception:
+        return PositionsSnapshot(total_open_cost=0.0, market_positions={}, cost_by_event={})
+
+    cost_by_event: dict[str, float] = {}
+    for ev in payload.get("event_positions", []):
+        ev_tkr = ev.get("event_ticker")
+        cost = float(ev.get("total_cost_dollars", 0) or 0)
+        if ev_tkr:
+            cost_by_event[ev_tkr] = cost
+
+    market_positions: dict[str, int] = {}
+    for mp in payload.get("market_positions", []):
+        tkr = mp.get("ticker")
+        pos = int(mp.get("position", 0) or 0)
+        if tkr and pos != 0:
+            market_positions[tkr] = pos
+
+    total_cost = sum(cost_by_event.values())
+    return PositionsSnapshot(
+        total_open_cost=total_cost,
+        market_positions=market_positions,
+        cost_by_event=cost_by_event,
+    )
+
+
+def get_live_balance(signer) -> float:
+    """Fetch live Kalshi cash balance in dollars. Returns -1.0 if unavailable."""
+    try:
+        r = signer.get(f"{KALSHI_BASE}/portfolio/balance")
+        r.raise_for_status()
+        cents = r.json().get("balance", 0)
+        return float(cents) / 100.0
+    except Exception:
+        return -1.0

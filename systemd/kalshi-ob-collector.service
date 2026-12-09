@@ -1,0 +1,17 @@
+[Unit]
+Description=Gemini BTC/USD L2 Orderbook Snapshot Collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/kalshi-tui
+EnvironmentFile=-%h/.config/kalshi-tui/trader.env
+ExecStart=%h/kalshi-tui/.venv/bin/python -m kalshi_trader.cli collect-ob
+Restart=always
+RestartSec=10
+StandardOutput=append:%h/.local/share/kalshi-tui/orderbook_collector.log
+StandardError=append:%h/.local/share/kalshi-tui/orderbook_collector.log
+
+[Install]
+WantedBy=default.target
